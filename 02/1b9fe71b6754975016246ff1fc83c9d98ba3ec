@@ -1,0 +1,19 @@
+tokamax/_src/ops/experimental/tpu/splash_attention/splash_attention_kernel.py
+  s_7629514d3dd574::t_e4d0e11c47edfe 198,1528,1534-1536,1721-1743
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.4",
+  "base_commit_sha": "021b9fe71b6754975016246ff1fc83c9d98ba3ec",
+  "prompts": {},
+  "sessions": {
+    "s_7629514d3dd574": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2304b-e075-7063-ab2e-8350bbf1d768",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "东羲 <liudonglai.ldl@antgroup.com>"
+    }
+  }
+}
