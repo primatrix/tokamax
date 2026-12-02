@@ -195,6 +195,7 @@ class SplashConfig:
   # Caller contract: every full tile in MaskInfo must also be fully allowed
   # by the runtime segment IDs. Partial tiles retain exact segment checks.
   segment_mask_on_partial_only: bool = False
+  bwd_skip_disjoint_subtiles: bool = False
   fwd_vmem_limit_bytes: int | None = None
   bwd_vmem_limit_bytes: int | None = None
   # An experimental scheduler that sometimes produces better softmax overlap.
@@ -1524,11 +1525,15 @@ def _flash_attention_dkv_kernel(
           should_write, q_head_index_per_kv_head == q_heads_per_kv_head - 1
       )
 
+  skip_subtiles = jnp.int32(0)
   if block_mask_ref is not None:
     head_axis = 0 if active_rows_ref is not None else 1
     kind = _block_mask_value(
         block_mask_ref, grid_idx, q_head, pl.num_programs(head_axis)
     )
+    if config.bwd_skip_disjoint_subtiles:
+      skip_subtiles = (kind & 0xFF) >> 2
+      kind &= 3
     should_not_mask = kind != 1
     should_run = kind != 0
   else:
@@ -1713,10 +1718,29 @@ def _flash_attention_dkv_kernel(
   num_iters = k_ref.shape[k_seq_axis] // bkv_compute
 
   def run_inner_loop(has_partial_mask):
-    lax.fori_loop(
-        0, num_iters, partial(body, has_partial_mask=has_partial_mask), None,
-        unroll=config.bwd_kv_unroll,
-    )
+    compute = partial(body, has_partial_mask=has_partial_mask)
+    if (
+        config.bwd_skip_disjoint_subtiles
+        and has_partial_mask
+        and 1 < num_iters <= 6
+        and mask_ref is None
+        and mask_function is None
+        and mask_value == base.DEFAULT_MASK_VALUE
+    ):
+      lse = logsumexp_ref[:1, :]
+      zero_probability = jnp.all((lse == -jnp.inf) | (lse >= mask_value / 2))
+
+      def masked_subtile(i, unused):
+        disjoint = ((skip_subtiles >> i) & 1) != 0
+
+        @pl.when(_not(disjoint & zero_probability))
+        def run():
+          compute(i, unused)
+
+      loop = masked_subtile
+    else:
+      loop = compute
+    lax.fori_loop(0, num_iters, loop, None, unroll=config.bwd_kv_unroll)
 
   @pl.when(jnp.logical_and(should_not_mask, should_run))
   def _():
