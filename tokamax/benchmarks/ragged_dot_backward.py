@@ -70,9 +70,7 @@ def _build(k, n, direction, mode):
 
       _, backward = jax.vjp(forward, x, weights)
       return backward(grad)[int(direction == "dW")]
-  elif mode in ("maxtext", "maxtext_skip_empty"):
-    skip_empty_groups = mode == "maxtext_skip_empty"
-
+  elif mode == "maxtext":
     def function(x, weights, grad, group_sizes):
       if direction == "dX":
         return tokamax_backend.gmm(
@@ -94,7 +92,6 @@ def _build(k, n, direction, mode):
           tiling=(512, 1024, 1024),
           input_buffer_count=2,
           combine_scopes=False,
-          skip_empty_groups=skip_empty_groups,
       )
   elif mode == "tuned":
     def function(x, weights, grad, group_sizes):
@@ -163,7 +160,7 @@ def main(iterations):
       uniform_sizes = jnp.asarray(GROUP_CASES["uniform"], jnp.int32)
       functions = {
           mode: _build(k, n, direction, mode)
-          for mode in ("vjp", "maxtext", "maxtext_skip_empty", "tuned")
+          for mode in ("vjp", "maxtext", "tuned")
       }
       executables = {
           mode: function.lower(x, weights, grad, uniform_sizes).compile()
@@ -173,26 +170,17 @@ def main(iterations):
         group_sizes = jnp.asarray(sizes, jnp.int32)
         args = (x, weights, grad, group_sizes)
         expected = _reference(x, weights, grad, group_sizes, direction)
-        timings = {}
         for mode, executable in executables.items():
           actual = executable(*args)
           error = jnp.max(jnp.abs(actual.astype(jnp.float32) - expected.astype(jnp.float32)))
           if actual.shape != expected.shape or actual.dtype != expected.dtype or float(error) != 0:
             raise AssertionError(f"{label=} {direction=} {case_name=} {mode=} {error=}")
           p50, p90 = _time(executable, args, iterations)
-          timings[mode] = (p50, p90)
           print(
               f"TIME {label} {direction} {case_name} {mode} "
               f"p50_ms={p50:.4f} p90_ms={p90:.4f}",
               flush=True,
           )
-        baseline = timings["maxtext"][0]
-        optimized = timings["maxtext_skip_empty"][0]
-        print(
-            f"SPEEDUP {label} {direction} {case_name} maxtext_skip_empty "
-            f"p50_ratio={baseline / optimized:.4f}",
-            flush=True,
-        )
 
 
 if __name__ == "__main__":

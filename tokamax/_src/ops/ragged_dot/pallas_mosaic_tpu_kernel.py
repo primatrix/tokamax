@@ -624,7 +624,6 @@ def gmm(
         "rhs_static_scale",
         "activation",
         "combine_scopes",
-        "skip_empty_groups",
     ],
 )
 def tgmm(
@@ -645,7 +644,6 @@ def tgmm(
     rhs_static_scale: float | None = None,
     activation: base.ActivationFunction | None = None,
     combine_scopes: bool = False,
-    skip_empty_groups: bool = False,
 ) -> jax.Array:
   """Compute lhs[:, sizes[i-1]:sizes[i]] @ rhs[sizes[i-1]:sizes[i], :].
 
@@ -670,8 +668,6 @@ def tgmm(
     rhs_static_scale: Compile-time scale when quantizing rhs instead of
       computing it from rhs values.
     activation: Activation function to apply to the output of the dot operation.
-    skip_empty_groups: Skip launch programs for empty groups and clear their
-      output slices after the kernel.
 
   Returns:
     A  3d, jax.Array with shape [num_groups, k, n].
@@ -713,7 +709,7 @@ def tgmm(
       tm=tm,
       start_group=group_offset[0],
       num_nonzero_groups=num_actual_groups,
-      visit_empty_groups=not skip_empty_groups,
+      visit_empty_groups=True,
   )
 
   def dot(x, y, preferred_element_type, *, precision=precision):
@@ -929,17 +925,7 @@ def tgmm(
   )
 
   with jax.named_scope(kernel_name):
-    output = call_gmm(group_metadata, group_offset, lhs, rhs)
-  if skip_empty_groups:
-    local_group_sizes = jax.lax.dynamic_slice_in_dim(
-        group_sizes, group_offset[0], num_actual_groups
-    )
-    output = jnp.where(
-        local_group_sizes[:, None, None] == 0,
-        jnp.zeros((), dtype=output.dtype),
-        output,
-    )
-  return output
+    return call_gmm(group_metadata, group_offset, lhs, rhs)
 
 
 def uniform_group_backward(
