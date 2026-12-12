@@ -926,3 +926,54 @@ def tgmm(
 
   with jax.named_scope(kernel_name):
     return call_gmm(group_metadata, group_offset, lhs, rhs)
+
+
+def uniform_group_backward(
+    lhs: jax.Array,
+    rhs: jax.Array,
+    num_groups: int,
+    output_tile: tuple[int, int],
+) -> jax.Array:
+  """Computes a BF16 gradient when each expert owns the same number of rows."""
+  rows = lhs.shape[0] // num_groups
+  lhs = lhs.reshape(num_groups, rows, -1)
+  tile_m, tile_n = output_tile
+  weight_grad = rhs.ndim == 2
+  if weight_grad:
+    rhs = rhs.reshape(num_groups, rows, -1)
+    height, width = lhs.shape[2], rhs.shape[2]
+    lhs_spec = pl.BlockSpec((None, rows, tile_m), lambda e, i, j: (e, 0, i))
+    rhs_spec = pl.BlockSpec((None, rows, tile_n), lambda e, i, j: (e, 0, j))
+    axis = 0
+  else:
+    height, width = rows, rhs.shape[1]
+    depth = lhs.shape[2]
+    lhs_spec = pl.BlockSpec((None, tile_m, depth), lambda e, i, j: (e, i, 0))
+    rhs_spec = pl.BlockSpec((None, tile_n, depth), lambda e, i, j: (e, j, 0))
+    axis = 1
+
+  def kernel(x_ref, y_ref, out_ref):
+    # Reuse a wide DMA tile while shortening the lifetime of its FP32 results.
+    # Each dot spans the complete expert reduction.
+    for col in range(0, tile_n, tile_n // 2):
+      columns = pl.ds(col, tile_n // 2)
+      y = y_ref[:, columns] if weight_grad else y_ref[columns, :]
+      value = lax.dot_general(
+          x_ref[...], y, (((axis,), (axis,)), ((), ())),
+          preferred_element_type=jnp.float32,
+      )
+      out_ref[:, columns] = value.astype(jnp.bfloat16)
+
+  shape = (num_groups, height, width)
+  output = pl.pallas_call(
+      kernel,
+      out_shape=jax.ShapeDtypeStruct(shape, jnp.bfloat16),
+      grid=(num_groups, height // tile_m, width // tile_n),
+      in_specs=[lhs_spec, rhs_spec],
+      out_specs=pl.BlockSpec((None, tile_m, tile_n), lambda e, i, j: (e, i, j)),
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=("parallel",) * 3, vmem_limit_bytes=63 * 1024**2
+      ),
+      name="uniform_group_drhs" if weight_grad else "uniform_group_dlhs",
+  )(lhs, rhs)
+  return output if weight_grad else output.reshape(-1, width)

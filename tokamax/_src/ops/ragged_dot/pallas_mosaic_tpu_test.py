@@ -19,6 +19,7 @@ from absl.testing import parameterized
 import jax
 import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
+import numpy as np
 import qwix
 from tokamax._src import mosaic_tpu as common
 from tokamax._src import quantization
@@ -92,6 +93,35 @@ class PallasMosaicTpuRaggedDotTest(test_base.RaggedDotTestBase):
     if jax.default_backend() != "tpu":
       self.skipTest("Only supported on TPUs.")
     super().setUp()
+
+  @parameterized.parameters("dlhs", "drhs")
+  def test_uniform_backward_runtime_groups(self, gradient):
+    if pltpu.get_tpu_info().generation != 7:
+      self.skipTest("Uniform backward tiling is tuned for TPU7x.")
+    config = pallas_mosaic_tpu.Config(uniform_output_tile=(256, 512))
+    op = pallas_mosaic_tpu.PallasMosaicTpuRaggedDot(config=config)
+    weight_grad = gradient == "drhs"
+    dims = (
+        pallas_mosaic_tpu.DRHS_RAGGED_DOT_DIM_NUMS if weight_grad
+        else pallas_mosaic_tpu.DLHS_RAGGED_DOT_DIM_NUMS
+    )
+    lhs = jax.random.randint(jax.random.key(0), (1024, 256), -3, 4)
+    rhs_shape = (1024, 512) if weight_grad else (4, 512, 256)
+    rhs = jax.random.randint(jax.random.key(1), rhs_shape, -3, 4)
+    lhs, rhs = lhs.astype(jnp.bfloat16), rhs.astype(jnp.bfloat16)
+
+    @jax.jit
+    def backward(x, y, sizes):
+      return op(x, y, group_sizes=sizes, ragged_dot_dimension_numbers=dims)
+
+    for sizes in ((256, 256, 256, 256), (0, 513, 255, 256)):
+      groups = jnp.array(sizes, jnp.int32)
+      actual = backward(lhs, rhs, groups)
+      expected = jax.lax.ragged_dot_general(
+          lhs, rhs, groups, dims, preferred_element_type=jnp.float32
+      ).astype(jnp.bfloat16)
+      self.assertEqual(actual.dtype, jnp.bfloat16)
+      np.testing.assert_array_equal(actual, expected)
 
   def test_vjp0(self):
     with test_base.override_chex_args(atol=0.2, rtol=0.01):

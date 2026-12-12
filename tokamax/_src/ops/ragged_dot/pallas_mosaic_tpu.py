@@ -74,6 +74,10 @@ class Config:
   tile_n: pydantic.PositiveInt = 128
   input_buffer_count: InputBufferCount = 2
   combine_scopes: bool = False
+  # Output rows and columns per DMA tile in the equal-size backward kernel.
+  uniform_output_tile: tuple[
+      pydantic.PositiveInt, pydantic.PositiveInt
+  ] | None = None
 
 
 # A temporary lookup table for optimized configs.
@@ -262,6 +266,41 @@ class PallasMosaicTpuRaggedDot(base.RaggedDot[Config, None]):
               lhs.dtype, rhs.dtype
           )
       )
+    def backward_dot(ragged, a, b):
+      tile = config.uniform_output_tile
+      if (
+          tile is None or self.interpret or activation is not None
+          or not isinstance(a, jax.Array) or not isinstance(b, jax.Array)
+          or a.dtype != jnp.bfloat16 or b.dtype != jnp.bfloat16
+          or preferred_element_type != jnp.bfloat16
+          or precision not in (
+              (jax.lax.Precision.DEFAULT, jax.lax.Precision.DEFAULT),
+              jax.lax.DotAlgorithmPreset.BF16_BF16_F32,
+          )
+      ):
+        return ragged(a, b)
+
+      weight_grad = b.ndim == 2
+      x = a.T if weight_grad else a
+      groups = group_sizes.size
+      if not groups or x.shape[0] % groups:
+        return ragged(a, b)
+      rows = x.shape[0] // groups
+      height = x.shape[1] if weight_grad else rows
+      if (
+          height % tile[0] or b.shape[1] % tile[1] or tile[1] % 256
+          or (not weight_grad and b.shape[0] != groups)
+      ):
+        return ragged(a, b)
+
+      # The representative group distribution used to tune a config can differ
+      # from the runtime routing, including partial tiles and empty experts.
+      return jax.lax.cond(
+          jnp.all(group_sizes == rows),
+          lambda: backend.uniform_group_backward(x, b, groups, tile),
+          lambda: ragged(a, b),
+      )
+
     if ragged_dot_dimension_numbers == DEFAULT_RAGGED_DOT_DIM_NUMS:  # gmm fwd
       # STRATEGY 1: full-channel quantization along the reduction dimension
       lhs = maybe_quantize(lhs, (1, lhs.shape[1]))
@@ -292,9 +331,8 @@ class PallasMosaicTpuRaggedDot(base.RaggedDot[Config, None]):
       else:
         lhs = maybe_quantize(lhs, (1, lhs.shape[1]))
         rhs = maybe_quantize(rhs, (1, 1, rhs.shape[2]))
-      out = backend.gmm(
-          lhs,
-          rhs,
+      ragged = functools.partial(
+          backend.gmm,
           group_sizes=group_sizes,
           precision=precision,
           out_dtype=preferred_element_type,
@@ -304,6 +342,7 @@ class PallasMosaicTpuRaggedDot(base.RaggedDot[Config, None]):
           input_buffer_count=config.input_buffer_count,
           activation=activation if not return_residuals else None,
       )
+      out = backward_dot(ragged, lhs, rhs)
     elif ragged_dot_dimension_numbers == DRHS_RAGGED_DOT_DIM_NUMS:  # drhs
       lhs_trans = jax.tree.map(lambda x: x.mT, lhs)
       # here, handle fast-path special cases that arise in backwards gmm
@@ -321,9 +360,8 @@ class PallasMosaicTpuRaggedDot(base.RaggedDot[Config, None]):
         lhs_trans = maybe_quantize(lhs_trans, (1, lhs_trans.shape[1]))
         rhs = maybe_quantize(rhs, (rhs.shape[0], 1))
 
-      out = backend.tgmm(
-          lhs_trans,
-          rhs,
+      ragged = functools.partial(
+          backend.tgmm,
           group_sizes=group_sizes,
           precision=precision,
           out_dtype=preferred_element_type,
@@ -333,6 +371,7 @@ class PallasMosaicTpuRaggedDot(base.RaggedDot[Config, None]):
           activation=activation if not return_residuals else None,
           combine_scopes=config.combine_scopes,
       )
+      out = backward_dot(ragged, lhs_trans, rhs)
     else:
       raise NotImplementedError(
           UNSUPPORTED_DIMENSIONS_MSG.format(ragged_dot_dimension_numbers)
@@ -354,6 +393,14 @@ class PallasMosaicTpuRaggedDot(base.RaggedDot[Config, None]):
     ragged_dot_dimension_numbers = ba.arguments.get(
         "ragged_dot_dimension_numbers", DEFAULT_RAGGED_DOT_DIM_NUMS
     )
+    def use_uniform_backward(key):
+      return (
+          key in ((65536, 3584, 2560, 64, False), (65536, 2560, 3584, 64, False))
+          and self.qdtype is None
+          and lhs.dtype == rhs.dtype == jnp.bfloat16
+          and pltpu.get_tpu_info().generation == 7
+      )
+
     default_config = Config()
     if ragged_dot_dimension_numbers == DEFAULT_RAGGED_DOT_DIM_NUMS:
       (m, k), (g, _, n) = lhs.shape, rhs.shape
@@ -373,6 +420,10 @@ class PallasMosaicTpuRaggedDot(base.RaggedDot[Config, None]):
       grad = lhs
       (m, n), (g, k, _) = grad.shape, rhs.shape  # lhs is out
       lut_key = (m, k, n, g, is_quantized)
+      if use_uniform_backward(lut_key):
+        return Config(
+            tile_m=512, tile_k=n, tile_n=k // 2, uniform_output_tile=(m // g, k)
+        )
       if lut_key in GMM_RHS_TRANSPOSE_TILING_TUNED_LUT:
         (tile_m, tile_k, tile_n), input_buffer_count = (
             GMM_RHS_TRANSPOSE_TILING_TUNED_LUT[lut_key]
@@ -391,6 +442,11 @@ class PallasMosaicTpuRaggedDot(base.RaggedDot[Config, None]):
         group_sizes = jnp.array(group_sizes)
       (m, k), (_, n), g = lhs.shape, grad.shape, group_sizes.shape[0]
       lut_key = (m, k, n, g, is_quantized)
+      if use_uniform_backward(lut_key):
+        return Config(
+            tile_m=512, tile_k=k // 2, tile_n=n // 2, combine_scopes=True,
+            uniform_output_tile=(k // 2, n),
+        )
       if lut_key in TGMM_TILING_TUNED_LUT:
         (tile_m, tile_k, tile_n), input_buffer_count = TGMM_TILING_TUNED_LUT[
             lut_key
