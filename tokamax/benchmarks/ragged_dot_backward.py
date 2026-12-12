@@ -14,7 +14,7 @@
 # ==============================================================================
 """Backward ragged-dot benchmark cases used by the MaxText MoE integration."""
 
-import argparse
+import os
 import time
 
 import jax
@@ -196,6 +196,4 @@ def main(iterations):
 
 
 if __name__ == "__main__":
-  parser = argparse.ArgumentParser()
-  parser.add_argument("--iterations", type=int, default=20)
-  main(parser.parse_args().iterations)
+  main(int(os.environ.get("TGMM_ITERATIONS", "20")))
