@@ -98,9 +98,7 @@ class PallasMosaicTpuRaggedDotTest(test_base.RaggedDotTestBase):
   def test_backward_runtime_groups(self, gradient):
     if pltpu.get_tpu_info().generation != 7:
       self.skipTest("Uniform backward tiling is tuned for TPU7x.")
-    config = pallas_mosaic_tpu.Config(
-        uniform_output_tile=(256, 512)
-    )
+    config = pallas_mosaic_tpu.Config(uniform_output_tile=(256, 512))
     op = pallas_mosaic_tpu.PallasMosaicTpuRaggedDot(config=config)
     weight_grad = gradient == "drhs"
     dims = (
