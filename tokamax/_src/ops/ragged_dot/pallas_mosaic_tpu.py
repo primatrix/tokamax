@@ -74,6 +74,8 @@ class Config:
   tile_n: pydantic.PositiveInt = 128
   input_buffer_count: InputBufferCount = 2
   combine_scopes: bool = False
+  # Skip TGMM launch programs for experts with no routed tokens.
+  skip_empty_groups: bool = False
   # Output rows and columns per DMA tile in the equal-size backward kernel.
   uniform_output_tile: tuple[
       pydantic.PositiveInt, pydantic.PositiveInt
@@ -370,6 +372,7 @@ class PallasMosaicTpuRaggedDot(base.RaggedDot[Config, None]):
           input_buffer_count=config.input_buffer_count,
           activation=activation if not return_residuals else None,
           combine_scopes=config.combine_scopes,
+          skip_empty_groups=config.skip_empty_groups,
       )
       out = backward_dot(ragged, lhs_trans, rhs)
     else:
@@ -445,6 +448,7 @@ class PallasMosaicTpuRaggedDot(base.RaggedDot[Config, None]):
       if use_uniform_backward(lut_key):
         return Config(
             tile_m=512, tile_k=k // 2, tile_n=n // 2, combine_scopes=True,
+            skip_empty_groups=True,
             uniform_output_tile=(k // 2, n),
         )
       if lut_key in TGMM_TILING_TUNED_LUT:

@@ -95,10 +95,12 @@ class PallasMosaicTpuRaggedDotTest(test_base.RaggedDotTestBase):
     super().setUp()
 
   @parameterized.parameters("dlhs", "drhs")
-  def test_uniform_backward_runtime_groups(self, gradient):
+  def test_backward_runtime_groups(self, gradient):
     if pltpu.get_tpu_info().generation != 7:
       self.skipTest("Uniform backward tiling is tuned for TPU7x.")
-    config = pallas_mosaic_tpu.Config(uniform_output_tile=(256, 512))
+    config = pallas_mosaic_tpu.Config(
+        uniform_output_tile=(256, 512), skip_empty_groups=True
+    )
     op = pallas_mosaic_tpu.PallasMosaicTpuRaggedDot(config=config)
     weight_grad = gradient == "drhs"
     dims = (
@@ -114,7 +116,16 @@ class PallasMosaicTpuRaggedDotTest(test_base.RaggedDotTestBase):
     def backward(x, y, sizes):
       return op(x, y, group_sizes=sizes, ragged_dot_dimension_numbers=dims)
 
-    for sizes in ((256, 256, 256, 256), (0, 513, 255, 256)):
+    # These distributions model expert-major routing.  The non-uniform cases
+    # include both partial tiles and experts that receive no tokens.  The
+    # backward fast path must prove uniformity at runtime before it is used.
+    group_cases = (
+        (256, 256, 256, 256),
+        (0, 341, 341, 342),
+        (0, 0, 512, 512),
+        (512, 256, 128, 128),
+    )
+    for sizes in group_cases:
       groups = jnp.array(sizes, jnp.int32)
       actual = backward(lhs, rhs, groups)
       expected = jax.lax.ragged_dot_general(
