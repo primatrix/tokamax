@@ -226,6 +226,8 @@ class SplashConfig:
   softmax_scale: float | None = None
   # Keeping the forward KV loop rolled can reduce VMEM for large tiles.
   fwd_kv_unroll: bool = True
+  # Skip empty compute sub-tiles and segment masks on full sub-tiles in fwd.
+  fwd_skip_subtiles: bool = False
 
   def __post_init__(self):
     if self.block_kv_compute is None:
@@ -1208,7 +1210,7 @@ def _splash_attention_forward(
             kv_blocks=kv_steps,
             bq=bq,
             bkv=bkv,
-            bkv_compute=bkv_compute,
+            bkv_compute=bkv_compute if config.fwd_skip_subtiles else None,
             keep_empty_rows=sinks is not None or save_residuals,
         )
     )
