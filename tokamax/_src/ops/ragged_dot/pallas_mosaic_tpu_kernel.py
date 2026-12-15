@@ -195,12 +195,10 @@ def make_group_metadata(
   # The remaining possible visits occur when a group starts inside of a tile at
   # a position other than the first row. We can calculate which m-dimension tile
   # each group starts in by floor-dividing its offset with `tm` and then count
-  # tile visits with a histogram.
+  # tile visits by integer ID.
   #
-  # To avoid double counting tile visits from the group that owns the tile,
-  # filter these out by assigning their tile id to `tile_m` (one beyond the max)
-  # such that they're ignored by the subsequent histogram. Also filter out any
-  # group which is empty.
+  # Use tiles_m as a sentinel for tile owners and skipped empty groups.
+  # The length bound on bincount discards this out-of-range ID.
   #
   # TODO: Invert 'partial_tile_mask' predicates to be more clear.
   partial_tile_mask = ((group_offsets[:-1] % tm) == 0) | (group_sizes == 0)
@@ -214,10 +212,8 @@ def make_group_metadata(
       partial_tile_mask, tiles_m, group_offsets[:-1] // tm
   )
 
-  tile_visits = (
-      jnp.histogram(partial_tile_ids, bins=tiles_m, range=(0, tiles_m - 1))[0]
-      + 1
-  )
+  # Count IDs directly. Float bin edges can round onto valid tile IDs.
+  tile_visits = jnp.bincount(partial_tile_ids, length=tiles_m) + 1
 
   # Create the m-dimension tile ids for each grid index based on the visit
   # counts for each tile.
