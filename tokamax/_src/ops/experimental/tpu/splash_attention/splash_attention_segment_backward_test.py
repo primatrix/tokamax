@@ -1,0 +1,600 @@
+# Copyright 2026 DeepMind Technologies Limited. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+
+"""Runtime KV-major scheduling and fused pullback against a dense FP64 oracle."""
+
+import math
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_kernel as sk
+from tokamax._src.ops.experimental.tpu.splash_attention.splash_attention_layout_test import _config
+from tokamax._src.ops.experimental.tpu.splash_attention.splash_attention_layout_test import _inputs
+from tokamax._src.ops.experimental.tpu.splash_attention.splash_attention_layout_test import _oracle
+from tokamax.experimental.utils.tuning.tpu import splash_segments
+
+
+def _schedule(q, kv, lse, *, n=2):
+  return sk._segment_dkv_schedule(
+      sk.MaskInfo(*([None] * 7)),
+      sk.SegmentIds(q, kv),
+      lse,
+      bq=128,
+      bkv=128 * n,
+      bkv_compute=128,
+      skip_subtiles=True,
+  )
+
+
+@pytest.mark.parametrize("case", splash_segments.CASES)
+@pytest.mark.parametrize("compact", [False, True])
+def test_segment_backward(case, compact):
+  nq, nk = 512, 4096
+  qs, ks = splash_segments.make_segment_ids(1, nq, nk, case)
+  ids = sk.SegmentIds(qs[0], ks[0])
+  arrays, _ = _inputs(nq, nk, 72, 72)
+  q, k, v, do = arrays
+  config = _config(
+      72,
+      bwd_segment_schedule=True,
+      bwd_defer_transpose=compact,
+      bwd_fold_scale=compact,
+      bwd_compact_rows=compact,
+      bwd_skip_disjoint_subtiles=True,
+  )
+  kernel = sk.make_splash_mha_single_device(
+      sk.mask_lib.FullMask((nq, nk)), config=config
+  )
+  out, pb = jax.vjp(lambda q, k, v: kernel(q, k, v, ids), q, k, v)
+  grads = pb(do)
+  expected, _, *derivatives = _oracle(
+      *arrays, ids, np.ones((nq, nk), bool), config
+  )
+  for actual, reference in zip((out, *grads), (expected, *derivatives)):
+    error = np.linalg.norm(np.asarray(actual, np.float64) - reference)
+    assert error < 0.01 * np.linalg.norm(reference)
+  unused = ~np.isin(ids.kv, ids.q)
+  for grad in grads[1:]:
+    np.testing.assert_array_equal(np.asarray(grad)[:, unused], 0)
+
+
+@pytest.mark.parametrize("n", [1, 2, 6, 8])
+def test_schedule_preserves_matches_and_empty_rows(n):
+  qs = jnp.repeat(jnp.array([-1, 0, 1, 257], jnp.int32), 128)
+  ks = jnp.repeat(
+      jnp.array([1000] * n + [1] + [300] * (n - 1) + [-1] * n + [257] * n), 128
+  )
+  info = _schedule(qs, ks, jnp.zeros((2, qs.size)), n=n)
+  count = int(info.num_active_blocks[0])
+  rows, cols, kinds = [
+      np.asarray(a)[:count]
+      for a in (info.active_rows, info.active_cols, info.block_mask)
+  ]
+  # With eight subtiles the compact six-bit skip encoding is disabled.
+  # In [1, 300], 257 can collide with 1 at coarse block granularity.
+  extra = [(1, 3)] if n == 8 else []
+  assert list(zip(rows, cols)) == [(0, 0), (1, 2), *extra, (2, 0), (3, 3)]
+  assert kinds[0] == 0
+  assert (int(kinds[1]) & 255) == (1 | (((1 << n) - 2) << 2) if n <= 6 else 1)
+  assert np.all(info.active_rows[count:] == -1)
+
+
+def test_vmap_union_includes_unsafe_lse():
+  qs = jnp.array([[1] * 128 + [3] * 128, [2] * 128 + [3] * 128])
+  ks = jnp.tile(jnp.repeat(jnp.arange(1, 4), 256), (2, 1))
+  lse = jnp.zeros((2, 2, 256)).at[0, 1, 255].set(sk.base.DEFAULT_MASK_VALUE)
+  schedule = jax.jit(jax.vmap(_schedule, out_axes=None))(qs, ks, lse)
+  count = int(schedule.num_active_blocks[0])
+  np.testing.assert_array_equal(schedule.active_rows[:count], [0, 0, 1, 1, 2])
+  np.testing.assert_array_equal(schedule.active_cols[:count], [0, 1, 0, 1, 1])
+  np.testing.assert_array_equal(schedule.block_mask[:count], 1)
+
+
+def test_compacted_slots_rotate_across_large_gaps():
+  # Absolute j % 3 would use slot 0 for each of these consecutive visits.
+  ids = sk.SegmentIds(
+      jnp.ones(128, jnp.int32),
+      jnp.repeat(jnp.array([1, 2, 2, 1, 3, 3, 1, 4, 4, 1]), 256),
+  )
+  info = sk._segment_dkv_schedule(
+      sk.MaskInfo(*([None] * 7)),
+      ids,
+      jnp.zeros((1, 128)),
+      bq=128,
+      bkv=256,
+      bkv_compute=128,
+      skip_subtiles=True,
+      compact_rows=True,
+  )
+  assert int(info.num_active_blocks[0]) == 4
+  np.testing.assert_array_equal(info.active_rows[:4], [0, 3, 6, 9])
+  np.testing.assert_array_equal(info.active_cols[:4] & 3, [0, 1, 2, 0])
+
+
+@pytest.mark.parametrize("compute", [128, 256])
+@pytest.mark.parametrize("pv_rowsum", [False, True])
+@pytest.mark.parametrize("fwd_pipeline", [False, True])
+def test_online_forward_with_deferred_dkv_transpose(compute, pv_rowsum, fwd_pipeline):
+  shape = (256, 1024)
+  arrays, ids = _inputs(*shape, 72, 96)
+  q, k, v, do = arrays
+  config = _config(
+      72,
+      max_logit_const=None,
+      fwd_pv_rowsum=pv_rowsum,
+      fwd_carry=fwd_pipeline,
+      compact_stats_output=fwd_pipeline,
+      omit_unused_max_logits=fwd_pipeline,
+      fwd_q_layout=(sk.QKVLayout.HEAD_DIM_MINOR if fwd_pipeline else None),
+      use_experimental_scheduler=fwd_pipeline,
+      block_kv_dkv_compute=compute,
+      bwd_segment_schedule=True,
+      bwd_compact_rows=True,
+      bwd_skip_disjoint_subtiles=True,
+      bwd_defer_transpose=True,
+      bwd_fold_scale=True,
+  )
+  kernel = sk.make_splash_mha_single_device(
+      sk.mask_lib.FullMask(shape), config=config
+  )
+  out, pb = jax.vjp(lambda q, k, v: kernel(q, k, v, ids), q, k, v)
+  expected, _, *derivatives = _oracle(
+      *arrays, ids, np.ones(shape, bool), config
+  )
+  for actual, reference in zip((out, *pb(do)), (expected, *derivatives)):
+    error = np.linalg.norm(np.asarray(actual, np.float64) - reference)
+    assert error < 0.01 * np.linalg.norm(reference)
+
+
+@pytest.mark.parametrize("n", [2, 8])
+def test_no_matching_ids_zero_all_gradients(n):
+  arrays, _ = _inputs(256, 1024, 72, 96)
+  q, k, v, do = arrays
+  ids = sk.SegmentIds(jnp.ones(256, jnp.int32), -jnp.ones(1024, jnp.int32))
+  config = _config(
+      72,
+      block_kv_dkv=128 * n,
+      bwd_segment_schedule=True,
+      bwd_compact_rows=True,
+      bwd_defer_transpose=True,
+      bwd_fold_scale=True,
+      bwd_skip_disjoint_subtiles=True,
+  )
+  kernel = sk.make_splash_mha_single_device(
+      sk.mask_lib.FullMask((256, 1024)), config=config
+  )
+  res = (
+      q,
+      k,
+      v,
+      ids,
+      None,
+      jnp.zeros_like(do),
+      jnp.full(q.shape[:2], -jnp.inf),
+      kernel.dkv_mask_info,
+  )
+  gradients = sk._splash_attention_bwd(res=res, grads=do, **kernel.kwargs)[2:5]
+  for gradient in gradients:
+    np.testing.assert_array_equal(np.asarray(gradient), 0)
+
+
+def test_range_overlap_with_holes_and_unsafe_lse():
+  # The range [-7, -1] admits -4 as a false positive. The unsafe second
+  # query tile must be kept for all heads, even for disjoint ID ranges.
+  ids = sk.SegmentIds(
+      jnp.array([-7, -1] * 64 + [8] * 128),
+      jnp.repeat(jnp.array([-4, -7, 0, 17]), 128),
+  )
+  info = sk._segment_dkv_schedule(
+      sk.MaskInfo(*([None] * 7)),
+      ids,
+      jnp.zeros((2, 256)).at[1, 128].set(sk.base.DEFAULT_MASK_VALUE),
+      bq=128,
+      bkv=256,
+      bkv_compute=128,
+      skip_subtiles=True,
+      compact_rows=True,
+  )
+  assert int(info.num_active_blocks[0]) == 3
+  np.testing.assert_array_equal(info.active_rows[:3], [0, 0, 1])
+  np.testing.assert_array_equal(info.active_cols[:3] >> 2, [0, 1, 1])
+  np.testing.assert_array_equal(info.block_mask[:3], 1)
+
+
+@pytest.mark.parametrize("case", ["repeated", "spread"])
+def test_sorted_segments_restore_query_and_kv_order(case):
+  shape = (512, 4096)
+  ids = sk.SegmentIds(
+      *(x[0] for x in splash_segments.make_segment_ids(1, *shape, case))
+  )
+  arrays, _ = _inputs(*shape, 72, 96)
+  q, k, v, do = arrays
+  config = _config(
+      72,
+      max_logit_const=None,
+      bwd_segment_schedule=True,
+      bwd_compact_rows=True,
+      bwd_defer_transpose=True,
+      bwd_fold_scale=True,
+      bwd_skip_disjoint_subtiles=True,
+      bwd_sort_segments=True,
+  )
+  kernel = sk.make_splash_mha_single_device(
+      sk.mask_lib.FullMask(shape), config=config
+  )
+  _, pb = jax.vjp(lambda q, k, v: kernel(q, k, v, ids), q, k, v)
+  _, _, *derivatives = _oracle(*arrays, ids, np.ones(shape, bool), config)
+  for actual, reference in zip(pb(do), derivatives):
+    error = np.linalg.norm(np.asarray(actual, np.float64) - reference)
+    assert error < 0.01 * np.linalg.norm(reference)
+
+
+@pytest.mark.parametrize("mode", ["causal", "sparse", "mqa", "gqa", "no_ids"])
+def test_ineligible_masks_and_heads_keep_original_schedule(mode, monkeypatch):
+  def unexpected_schedule(*args, **kwargs):
+    raise AssertionError("segment grid must be disabled for this workload")
+
+  monkeypatch.setattr(sk, "_segment_dkv_schedule", unexpected_schedule)
+  shape = (256, 512)
+  arrays, ids = _inputs(*shape, 72, 72, mode)
+  q, k, v, do = arrays
+  mask = np.ones(shape, dtype=bool)
+  if mode == "causal":
+    mask = np.tril(mask)
+    ids = sk.SegmentIds(ids.kv[:256], ids.kv)
+  elif mode == "sparse":
+    mask = np.arange(256)[:, None] // 128 == np.arange(512)[None, :] // 256
+  elif mode == "no_ids":
+    ids = None
+  factory = (
+      sk.make_splash_mqa_single_device
+      if mode == "mqa"
+      else sk.make_splash_mha_single_device
+  )
+  cfg = _config(
+      72,
+      bwd_segment_schedule=True,
+      bwd_compact_rows=True,
+      bwd_defer_transpose=True,
+      bwd_fold_scale=True,
+      bwd_skip_disjoint_subtiles=True,
+      bwd_sort_segments=True,
+  )
+  kernel = factory(mask, config=cfg)
+  _, pb = jax.vjp(lambda q, k, v: kernel(q, k, v, ids), q, k, v)
+  _, _, *derivatives = _oracle(*arrays, ids, mask, cfg)
+  for actual, reference in zip(pb(do), derivatives):
+    error = np.linalg.norm(np.asarray(actual, np.float64) - reference)
+    assert error < 0.01 * np.linalg.norm(reference)
+
+
+@pytest.mark.parametrize("n", [6, 7, 8])
+def test_compact_outer_subtiles_and_empty_queries(n):
+  # Only the first and last subtiles have any matches. Empty queries
+  # share a tile with live queries and must still give exactly zero dQ.
+  shape = (256, 256 * n)
+  arrays, _ = _inputs(*shape, 72, 96)
+  q, k, v, do = arrays
+  ids = sk.SegmentIds(
+      jnp.repeat(jnp.array([7, 8, -3, 8]), 64),
+      jnp.repeat(jnp.array([7] + [0] * (n - 2) + [-3] + [0] * n), 128),
+  )
+  cfg = _config(
+      72,
+      block_kv_dkv=128 * n,
+      bwd_segment_schedule=True,
+      bwd_compact_rows=True,
+      bwd_defer_transpose=True,
+      bwd_fold_scale=True,
+      bwd_skip_disjoint_subtiles=True,
+  )
+  kernel = sk.make_splash_mha_single_device(
+      sk.mask_lib.FullMask(shape), config=cfg
+  )
+  clean = sk.SegmentIds(jnp.where(ids.q == 8, 7, ids.q), ids.kv)
+  out, lse, *_ = _oracle(*arrays, clean, np.ones(shape, bool), cfg)
+  live = ids.q != 8
+  out = jnp.where(live[None, :, None], jnp.asarray(out, q.dtype), 0)
+  lse = jnp.where(live, jnp.asarray(lse, jnp.float32) * sk.LOG2E, -jnp.inf)
+  res = (q, k, v, ids, None, out, lse, kernel.dkv_mask_info)
+  grads = sk._splash_attention_bwd(res=res, grads=do, **kernel.kwargs)[2:5]
+  masked_do = jnp.where(live[None, :, None], do, 0)
+  _, _, *expected = _oracle(
+      q, k, v, masked_do, clean, np.ones(shape, bool), cfg
+  )
+  for actual, reference in zip(grads, expected):
+    error = np.linalg.norm(np.asarray(actual, np.float64) - reference)
+    assert error < 0.01 * np.linalg.norm(reference)
+  np.testing.assert_array_equal(np.asarray(grads[0])[:, ~np.asarray(live)], 0)
+  for grad in grads[1:]:
+    np.testing.assert_array_equal(
+        np.asarray(grad)[:, np.asarray(ids.kv == 0)], 0
+    )
+
+
+def test_wide_vmap_union_with_unsafe_lse():
+  def schedule(q, kv, lse):
+    return sk._segment_dkv_schedule(
+        sk.MaskInfo(*([None] * 7)),
+        sk.SegmentIds(q, kv),
+        lse,
+        bq=128,
+        bkv=1024,
+        bkv_compute=128,
+        skip_subtiles=True,
+        compact_rows=True,
+    )
+
+  qs = jnp.repeat(jnp.array([[1, 3], [8, 3]]), 128, axis=1)
+  ks = jnp.tile(jnp.repeat(jnp.arange(1, 9), 128), (2, 1))
+  lse = jnp.zeros((2, 2, 256)).at[0, 1, 255].set(sk.base.DEFAULT_MASK_VALUE)
+  info = jax.jit(jax.vmap(schedule, out_axes=None))(qs, ks, lse)
+  np.testing.assert_array_equal(info.block_mask, [(0b01111110 << 2) | 1, 1])
+
+
+@pytest.mark.parametrize("n", [2, 16])
+def test_forward_prunes_coarse_collision_and_preserves_high_bit(n):
+  # ID 257 collides with 1 modulo 256. The coarse range [1, 513] also
+  # contains 257, yet no individual subtile in the first block can match.
+  # The only match in the second block is the last subtile (bit 31 for n=16).
+  ids = sk.SegmentIds(
+      jnp.full((128,), 257, jnp.int32),
+      jnp.repeat(jnp.array([1] + [513] * (2 * n - 2) + [257]), 128),
+  )
+  info, first, last, states = sk._refine_mask_info_with_segments(
+      sk.MaskInfo(*([None] * 7)),
+      ids,
+      q_blocks=1,
+      kv_blocks=2,
+      bq=128,
+      bkv=128 * n,
+      bkv_compute=128,
+      keep_empty_rows=True,
+  )
+  assert int(info.num_active_blocks[0]) == 1
+  assert int(info.active_cols[0]) == 1
+  assert int(states[0]) & 0xFFFFFFFF == 2 << (2 * (n - 1))
+  assert first[0] and last[0]
+
+
+def test_forward_subtile_union_preserves_empty_rows():
+  def schedule(q, kv):
+    return sk._refine_mask_info_with_segments(
+        sk.MaskInfo(*([None] * 7)),
+        sk.SegmentIds(q, kv),
+        q_blocks=2,
+        kv_blocks=2,
+        bq=128,
+        bkv=256,
+        bkv_compute=128,
+        keep_empty_rows=True,
+    )
+
+  qs = jnp.repeat(jnp.array([[1, 5], [4, 5]]), 128, axis=1)
+  ks = jnp.tile(jnp.repeat(jnp.arange(1, 5), 128), (2, 1))
+  info, _, _, states = jax.jit(jax.vmap(schedule, out_axes=None))(qs, ks)
+  assert int(info.num_active_blocks[0]) == 3
+  np.testing.assert_array_equal(info.active_rows[:3], [0, 0, 1])
+  np.testing.assert_array_equal(info.active_cols[:3], [0, 1, 0])
+  np.testing.assert_array_equal(states[:3], [1, 4, 0])
+
+
+@pytest.mark.parametrize("n", [2, 3, 4, 5, 6, 7, 8])
+def test_coalesce_respects_skip_bits_and_tail(n):
+  # Start runs at odd offsets and exercise 4, 2, 1 as well as a skipped tail.
+  kv_len = math.lcm(256, 128 * n) * math.ceil(3 * n * 128 / math.lcm(256, 128 * n))
+  shape = (256, kv_len)
+  arrays, _ = _inputs(*shape, 72, 96)
+  q, k, v, do = arrays
+  runs = [[2, 1, 1, 1, 1, 1, 1, 1], [1, 1, 2, 1, 1, 2, 1, 2], [2] * 8]
+  active_kv = np.asarray(runs, np.int32)[:, :n].ravel().repeat(128)
+  kv = np.full(kv_len, -1, np.int32)
+  kv[:active_kv.size] = active_kv
+  # Keep some partial subtiles to verify that merging does not bypass masking.
+  kv[:active_kv.size:31] = 2
+  ids = sk.SegmentIds(jnp.ones(shape[0], jnp.int32), jnp.asarray(kv))
+  cfg = _config(
+      72, max_logit_const=None, block_kv=128, block_kv_dkv=128 * n,
+      bwd_segment_schedule=True, bwd_compact_rows=True,
+      bwd_skip_disjoint_subtiles=True, bwd_defer_transpose=True,
+      bwd_fold_scale=True, bwd_coalesce_subtiles=True,
+  )
+  kernel = sk.make_splash_mha_single_device(sk.mask_lib.FullMask(shape), config=cfg)
+  _, pullback = jax.vjp(lambda a, b, c: kernel(a, b, c, ids), q, k, v)
+  grads = pullback(do)
+  _, _, *expected = _oracle(*arrays, ids, np.ones(shape, bool), cfg)
+  for actual, reference in zip(grads, expected):
+    error = np.linalg.norm(np.asarray(actual, np.float64) - reference)
+    assert error < 0.01 * np.linalg.norm(reference)
+  for grad in grads[1:]:
+    np.testing.assert_array_equal(np.asarray(grad)[:, kv == 2], 0)
+
+
+def test_folded_mask_distinguishes_empty_from_unsafe_finite_lse():
+  # The first query has no matching key but a deliberately unsafe normalizer:
+  # exp2(mask - mask) = 1. The other queries match but have an empty LSE.
+  shape = (128, 1024)
+  cfg = _config(
+      72, max_logit_const=None, block_kv_dkv=1024,
+      bwd_segment_schedule=True, bwd_compact_rows=True,
+      bwd_skip_disjoint_subtiles=True, bwd_defer_transpose=True,
+      bwd_fold_scale=True, bwd_coalesce_subtiles=True,
+  )
+  kernel = sk.make_splash_mha_single_device(sk.mask_lib.FullMask(shape), config=cfg)
+  (q, k, v, do), _ = _inputs(*shape, 72, 72)
+  ids = sk.SegmentIds(
+      jnp.ones(128, jnp.int32).at[0].set(-1), jnp.ones(1024, jnp.int32)
+  )
+  lse = jnp.full(q.shape[:2], -jnp.inf).at[:, 0].set(sk.base.DEFAULT_MASK_VALUE)
+  res = (q, k, v, ids, None, jnp.zeros_like(do), lse, kernel.dkv_mask_info)
+  dq, _, dv = sk._splash_attention_bwd(res=res, grads=do, **kernel.kwargs)[2:5]
+  np.testing.assert_array_equal(np.asarray(dq[:, 1:]), 0)
+  np.testing.assert_array_equal(np.asarray(dv), np.broadcast_to(do[:, :1], dv.shape))
+
+
+@pytest.mark.parametrize("rowsum", [False, True])
+def test_forward_scans_partial_then_high_full_bit(rowsum):
+  shape = (128, 2048)
+  cfg = _config(
+      72, max_logit_const=None, block_kv=2048, fwd_pv_rowsum=rowsum,
+      fwd_kv_unroll=False,
+  )
+  kernel = sk.make_splash_mha_single_device(sk.mask_lib.FullMask(shape), config=cfg)
+  arrays, _ = _inputs(*shape, 72, 72)
+  q, k, v, _ = arrays
+  kv = jnp.full(2048, -1, jnp.int32).at[256:320].set(1).at[-128:].set(1)
+  ids = sk.SegmentIds(jnp.ones(128, jnp.int32), kv)
+  output = kernel(q, k, v, ids)
+  expected, *_ = _oracle(*arrays, ids, np.ones(shape, bool), cfg)
+  error = np.linalg.norm(np.asarray(output, np.float64) - expected)
+  assert error < 0.01 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("group,n", [(2, 2), (4, 5), (4, 8), (4, 3)])
+def test_grouped_q_preserves_live_runs_and_dq_alias(group, n):
+  # End of one byte and start of the next must never form a wider dot.
+  # The first and fourth KV rows revisit dQ slot zero. Some neighbours in
+  # the second visit have no live bits and must preserve the aliased value.
+  shape = (1024, 5 * n * 128)
+  arrays, _ = _inputs(*shape, 72, 96)
+  q, k, v, do = arrays
+  qs = jnp.repeat(jnp.array([0, 1, -1, 257, 4, 5, 6, 7]), 128)
+  ks = np.full((5, n), 99, np.int32)
+  ks[0, 0], ks[0, -1] = 1, 0
+  ks[1, :2] = [-1, 4]
+  ks[2, :2] = [5, 6]
+  ks[3, -1] = 257
+  ks[4, :] = 7
+  ids = sk.SegmentIds(qs, jnp.asarray(ks.ravel().repeat(128)))
+  cfg = _config(
+      72, max_logit_const=None, block_kv=128, block_kv_dkv=128 * n,
+      bwd_segment_schedule=True, bwd_compact_rows=True,
+      bwd_skip_disjoint_subtiles=True, bwd_defer_transpose=True,
+      bwd_fold_scale=True, bwd_coalesce_subtiles=True, bwd_q_group_size=group,
+  )
+  kernel = sk.make_splash_mha_single_device(sk.mask_lib.FullMask(shape), config=cfg)
+  _, pb = jax.vjp(lambda a, b, c: kernel(a, b, c, ids), q, k, v)
+  _, _, *expected = _oracle(*arrays, ids, np.ones(shape, bool), cfg)
+  for actual, reference in zip(pb(do), expected):
+    error = np.linalg.norm(np.asarray(actual, np.float64) - reference)
+    assert error < 0.01 * np.linalg.norm(reference)
+
+
+def test_grouped_q_high_bit_and_noop():
+  def schedule(kv):
+    ids = sk.SegmentIds(jnp.repeat(jnp.arange(4), 128), kv)
+    return sk._segment_dkv_schedule(
+        sk.MaskInfo(*([None] * 7)), ids, jnp.zeros((1, 512)),
+        bq=128, bkv=1024, bkv_compute=128, skip_subtiles=True,
+        compact_rows=True, q_group_size=4,
+    )
+
+  kv = jnp.full(2048, 9, jnp.int32)
+  empty = schedule(kv)
+  assert int(empty.num_active_blocks[0]) == 1
+  assert int(empty.block_mask[0]) == 0
+  high = schedule(kv.at[-1].set(3))
+  assert int(high.num_active_blocks[0]) == 1
+  assert int(high.active_rows[0]) == 1
+  assert int(high.block_mask[0]) == -(1 << 31)
+
+
+def test_explicit_mxu_requires_supported_schedule_and_tiles():
+  assert _config(72).enable_explicit_mxu is False
+  assert _config(72).bwd_mxu == "auto"
+  assert _config(72).explicit_mxu_mode is None
+  assert _config(72, bwd_mxu="pair").explicit_mxu_mode is None
+  assert _config(72, enable_explicit_mxu=True).explicit_mxu_mode == "reuse"
+  paired = _config(72, enable_explicit_mxu=True, bwd_mxu="pair")
+  assert paired.explicit_mxu_mode == "pair"
+  with pytest.raises(ValueError, match="Unknown backward MXU"):
+    _config(72, bwd_mxu="unknown")
+  arrays, ids = _inputs(128, 256, 72, 72)
+  config = _config(72, enable_explicit_mxu=True, bwd_segment_schedule=True)
+  kernel = sk.make_splash_mha_single_device(
+      sk.mask_lib.FullMask((128, 256)), config=config
+  )
+
+  def backward(q, k, v, do):
+    _, pullback = jax.vjp(lambda a, b, c: kernel(a, b, c, ids), q, k, v)
+    return pullback(do)
+
+  with pytest.raises(ValueError, match="Explicit MXU requires"):
+    jax.eval_shape(backward, *arrays)
+
+
+def _mxu_mesh():
+  if not hasattr(sk.pltpu, "matmul_push_rhs"):
+    pytest.skip("JAX lacks the low-level TPU matmul API")
+  return jax.sharding.AbstractMesh(
+      (1,), ("x",),
+      abstract_device=jax.sharding.AbstractDevice("TPU7x", 1, "tpu"),
+  )
+
+
+@pytest.mark.parametrize(
+    "dims,mode,left,right,out,stages",
+    [
+        (sk.NN_DIM_NUMBERS, "reuse", (2048, 72), (72, 512), (2048, 512),
+         [0, None]),
+        (sk.NN_DIM_NUMBERS, "dual1024", (2048, 72), (72, 512), (2048, 512),
+         [0, 0]),
+        (sk.NT_DIM_NUMBERS, "dual", (1024, 1024), (72, 1024), (1024, 72),
+         [0, 1, 0, 1]),
+        (sk.TN_DIM_NUMBERS, "dual256", (512, 72), (512, 512), (72, 512),
+         [0, 1]),
+    ],
+)
+def test_explicit_mxu_schedule(dims, mode, left, right, out, stages):
+  """Trace the BF16 pipeline without executing MXU primitives on the CPU."""
+  with jax.sharding.use_abstract_mesh(_mxu_mesh()):
+    graph = jax.make_jaxpr(lambda a, b: sk._explicit_dot(a, b, dims, mode))(
+        jax.ShapeDtypeStruct(left, jnp.bfloat16),
+        jax.ShapeDtypeStruct(right, jnp.bfloat16),
+    )
+  assert graph.out_avals[0].shape == out
+  assert graph.out_avals[0].dtype == jnp.float32
+  scopes = [
+      e.params["jaxpr"] for e in graph.jaxpr.eqns
+      if e.primitive.name == "run_scoped"
+  ]
+  ops = [e for scope in scopes for e in scope.eqns]
+  pushes = [e.params for e in ops if e.primitive.name == "matmul_push_rhs"]
+  assert [(p["mxu_index"], p["staging_register"]) for p in pushes] == [
+      (unit, s) for s in stages if s is not None for unit in (0, 1)
+  ]
+  assert all(p["transpose"] == (dims == sk.NT_DIM_NUMBERS) for p in pushes)
+  loads = [
+      e.params["load_staged_rhs"] for e in ops
+      if e.primitive.name == "matmul_acc_lhs"
+  ]
+  assert loads == [s for s in stages for _ in (0, 1)]
+  pops = [e for e in ops if e.primitive.name == "matmul_pop"]
+  assert len(pops) == (4 if dims == sk.NN_DIM_NUMBERS else 2)
+
+
+def test_paired_mxu_dkv_preserves_widths_and_tail():
+  with jax.sharding.use_abstract_mesh(_mxu_mesh()):
+    scores = jax.ShapeDtypeStruct((1280, 512), jnp.bfloat16)
+    dv, dk = jax.eval_shape(
+        sk._paired_dkv, scores, scores,
+        jax.ShapeDtypeStruct((128, 512), jnp.bfloat16),
+        jax.ShapeDtypeStruct((72, 512), jnp.bfloat16),
+    )
+  assert dv.shape == (1280, 128)
+  assert dk.shape == (1280, 72)
+  assert dv.dtype == dk.dtype == jnp.float32
