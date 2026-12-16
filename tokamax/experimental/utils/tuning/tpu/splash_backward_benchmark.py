@@ -581,6 +581,11 @@ def main():
       help="Carry online state, use head-minor Q, compact statistics and LP scheduling.",
   )
   parser.add_argument(
+      "--fwd-pack-rowsum", action="store_true",
+      help="Pack the denominator into O on narrow heads. With --fwd-pipeline "
+      "use the default scheduler instead of LP.",
+  )
+  parser.add_argument(
       "--enable-explicit-mxu", action="store_true",
       help="Use low-level backward MXU operations (default schedule: reuse).",
   )
@@ -653,10 +658,11 @@ def main():
   cfg = sk.SplashConfig(
       fwd_pv_rowsum=args.fwd_pv_rowsum,
       fwd_carry=args.fwd_pipeline,
+      fwd_pack_rowsum=args.fwd_pack_rowsum,
       compact_stats_output=args.fwd_pipeline,
       omit_unused_max_logits=args.fwd_pipeline,
       fwd_q_layout=sk.QKVLayout.HEAD_DIM_MINOR if args.fwd_pipeline else None,
-      use_experimental_scheduler=args.fwd_pipeline,
+      use_experimental_scheduler=args.fwd_pipeline and not args.fwd_pack_rowsum,
       block_q=min(fq, args.q),
       block_kv=min(fk, args.kv),
       block_kv_compute=min(fc, args.kv),
@@ -757,6 +763,8 @@ def main():
           record["explicit_mxu_mode"] = config.explicit_mxu_mode
         if args.fwd_pipeline:
           record["fwd_pipeline"] = True
+        if args.fwd_pack_rowsum:
+          record["fwd_pack_rowsum"] = True
         if args.fwd_pv_rowsum:
           record["fwd_pv_rowsum"] = True
         if args.bwd_vmem_mib:

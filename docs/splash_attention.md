@@ -1082,3 +1082,21 @@ MXU 工作量没有变化，收益来自把 full 或 all-active KV loop 的 `m/l
 
 `fwd_full`、`fwd_partial`、`fwd_holes2` 以及 `empty` segment case 均完成了
 O 和 LSE 对照校验。启用 `fwd_carry` 的前反向 CPU 回归测试通过。
+
+### Opt-in packed forward rowsum
+
+`SplashConfig.fwd_pack_rowsum` is an opt-in v7x path for BF16 `D_v < 128`
+with online softmax and sequence-minor V. It computes `P @ [V | 1]` with a
+128-column result and carries the denominator in the tail columns of the O
+scratch buffer. The default remains `False`. It is exposed by the benchmark as
+`--fwd-pack-rowsum`, which also leaves the LP scheduler disabled for this path.
+The path is disabled when sinks, fixed logit shifts, a per-head max-logit input,
+or `D_v == 128` is present.
+
+A formal P7 run with the same `mixed_256k` workload and `1024x4096x512` tile
+measured 2.594 ms. The MXU floor stayed at 1.759 ms, so mapped-MXU efficiency was 67.8%. The deltas were 4.545M vector issues and 4.773M scalar issues.
+The output and LSE matched the reference on `empty`, `mixed_256k`, `fwd_full`,
+`fwd_partial`, and `fwd_holes2`. The lower vector count comes from removing the
+separate denominator update. Scalar address and loop control, softmax
+`vmax/vsub/vexp2/vmul`, and MRB readout remain above the 90% budget. This path
+therefore remains opt-in and does not claim the 90% target.

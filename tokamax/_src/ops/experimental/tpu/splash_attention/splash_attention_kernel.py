@@ -255,6 +255,8 @@ class SplashConfig:
   fwd_carry: bool = False
   # Override Q layout for the forward pass without changing dKV scheduling.
   fwd_q_layout: QKVLayout | None = None
+  # For online BF16 PV with spare lanes, carry the denominator inside O.
+  fwd_pack_rowsum: bool = False
 
   def __post_init__(self):
     if self.bwd_mxu != "auto" and self.bwd_mxu not in _MXU_ROWS:
@@ -487,6 +489,7 @@ def flash_attention_kernel(
     fuse_reciprocal: bool,  # config.fuse_reciprocal or not save_residuals
     config: SplashConfig,
     native_layout: bool = False,
+    pack_rowsum: bool = False,
 ):
   del mask_next_ref, active_rows_ref
   float32 = jnp.float32
@@ -535,7 +538,8 @@ def flash_attention_kernel(
 
     if sinks_ref is None and max_logit_estimate is None:
       m_scratch_ref[...] = jnp.full_like(m_scratch_ref, mask_value)
-      l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
+      if not pack_rowsum:
+        l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
     elif sinks_ref is None and max_logit_estimate is not None:
       m_scratch_ref[...] = jnp.full_like(m_scratch_ref, max_logit_estimate)
       l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
@@ -605,11 +609,12 @@ def flash_attention_kernel(
       return
     slice_k = pl.ds(kv_compute_index * bkv_compute, bkv_compute)
     if carry is None:
-      m_prev, l_prev = m_scratch_ref[...], l_scratch_ref[...]
+      m_prev = m_scratch_ref[...]
+      l_prev = None if pack_rowsum else l_scratch_ref[...]
     else:
       m_prev, l_prev, o_prev = carry
     assert m_prev.shape == (bq, NUM_LANES)
-    assert l_prev.shape == (bq, NUM_LANES)
+    assert pack_rowsum or l_prev.shape == (bq, NUM_LANES)
 
     q = q_ref[...] if config.q_layout == HEAD_DIM_MINOR else q_ref[...].T
     if config.use_base2_exp and config.softmax_scale is None:
@@ -681,6 +686,22 @@ def flash_attention_kernel(
         and v_ref.dtype == jnp.bfloat16
         and head_dim_v <= NUM_LANES
     )
+    if pack_rowsum:
+      # The extra columns of P @ [V | 1] obey the same online recurrence
+      # as O. Keep them in the accumulator until the last KV program.
+      v = jnp.pad(
+          v_ref[:, slice_k], ((0, NUM_LANES - head_dim_v), (0, 0)),
+          constant_values=1,
+      )
+      pv = lax.dot_general(
+          s_curr, v, NT_DIM_NUMBERS, preferred_element_type=jnp.float32
+      )
+      alpha = exp(m_prev - m_next)
+      if carry is not None:
+        return m_next, l_prev, alpha * o_prev + pv
+      m_scratch_ref[...] = m_next
+      o_scratch_ref[...] = alpha * o_scratch_ref[...] + pv
+      return
     if pv_rowsum:
       # Use the upper half of the same 256-wide dot for P @ 1. Its 128
       # identical columns already match the replicated online denominator.
@@ -769,7 +790,11 @@ def flash_attention_kernel(
           # loop. Expose its recurrence to the scheduler without reordering KV.
           state = None
           if config.fwd_carry and max_logit_estimate is None and not native_layout:
-            state = m_scratch_ref[...], l_scratch_ref[...], o_scratch_ref[...]
+            state = (
+                m_scratch_ref[...],
+                None if pack_rowsum else l_scratch_ref[...],
+                o_scratch_ref[...],
+            )
           state = lax.fori_loop(
               0,
               num_iters,
@@ -782,7 +807,10 @@ def flash_attention_kernel(
               unroll=config.fwd_kv_unroll,
           )
           if state is not None:
-            m_scratch_ref[...], l_scratch_ref[...], o_scratch_ref[...] = state
+            m_scratch_ref[...] = state[0]
+            if not pack_rowsum:
+              l_scratch_ref[...] = state[1]
+            o_scratch_ref[...] = state[2]
 
         @pl.when(is_all_full)
         def _():
@@ -842,15 +870,20 @@ def flash_attention_kernel(
       if max_logits_ref is not None:
         max_logits_ref[...] = m_native.astype(max_logits_ref.dtype)
       return
-    l = l_scratch_ref[...]
+    if pack_rowsum:
+      l = jnp.broadcast_to(
+          o_scratch_ref[:, head_dim_v:head_dim_v + 1], (bq, NUM_LANES)
+      )
+    else:
+      l = l_scratch_ref[...]
     m = m_scratch_ref[...]
     if fuse_reciprocal:  # allows fusing reciprocal out of the kernel
       denominator = jnp.where(l == 0, 1.0, l)
       l_inv = jnp.tile(1.0 / denominator, (1, head_dim_v_repeats))
       l_inv = l_inv[..., : o_scratch_ref.shape[-1]]
-      o_ref[...] = (o_scratch_ref[...] * l_inv).astype(o_ref.dtype)
+      o_ref[...] = (o_scratch_ref[...] * l_inv)[:, :head_dim_v].astype(o_ref.dtype)
     else:
-      o_ref[...] = o_scratch_ref[...].astype(o_ref.dtype)
+      o_ref[...] = o_scratch_ref[:, :head_dim_v].astype(o_ref.dtype)
     if logsumexp_ref is not None:
       assert logsumexp_ref.shape == (
           (NUM_SUBLANES, bq) if config.compact_stats_output else (bq, NUM_LANES)
@@ -1272,6 +1305,17 @@ def _splash_attention_forward(
     config = dataclasses.replace(config, compact_stats_output=True)
   num_q_heads, q_seq_len, head_dim_qk = q.shape
   head_dim_v = v.shape[-1]
+  # Sinks initialize L independently of O. Keep their original path, as
+  # well as fixed-shift attention and heads without a spare output lane.
+  pack_rowsum = (
+      config.fwd_pack_rowsum
+      and config.max_logit_const is None
+      and max_logit_value is None
+      and sinks is None
+      and config.v_layout == QKVLayout.SEQ_MINOR
+      and v.dtype == jnp.bfloat16
+      and head_dim_v < NUM_LANES
+  )
   bq, bkv = config.block_q, config.block_kv
   bkv_compute = config.block_kv_compute
   fuse_reciprocal = config.fuse_reciprocal or not save_residuals
@@ -1645,6 +1689,7 @@ def _splash_attention_forward(
             config=config,
             mask_function=mask_function,
             native_layout=native_layout,
+            pack_rowsum=pack_rowsum,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=7,
@@ -1663,11 +1708,11 @@ def _splash_attention_forward(
                     if native_layout
                     else (bq, NUM_LANES),
                     jnp.float32,
-                ),  # l_scratch
+                ) if not pack_rowsum else None,  # l_scratch
                 pltpu.VMEM(
                     (head_dim_v, bq)
                     if native_layout
-                    else (bq, head_dim_v),
+                    else (bq, NUM_LANES if pack_rowsum else head_dim_v),
                     jnp.float32,
                 ),  # o_scratch
             ],
