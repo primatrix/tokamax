@@ -29,6 +29,7 @@ import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_kernel as splash
 from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_mask as mask_lib
+from tokamax.experimental.utils.tuning.tpu import splash_segments
 import tune_jax
 
 
@@ -55,8 +56,8 @@ flags.DEFINE_bool(
 flags.DEFINE_enum(
     "segment_mode",
     "none",
-    ["none", "mixed_256k"],
-    "Segment IDs mode: none or mixed_256k.",
+    ["none", *splash_segments.CASES],
+    "Deterministic segment ID distribution.",
 )
 
 
@@ -76,42 +77,6 @@ _mask_name_to_fn = {
         shape[-2:], offset=offset
     ),
 }
-
-
-def _make_segment_ids(
-    batch_size: int,
-    q_seq_len: int,
-    kv_seq_len: int,
-    segment_mode: str,
-) -> tuple[jax.Array, jax.Array] | None:
-  if segment_mode == "none":
-    return None
-  if segment_mode != "mixed_256k":
-    raise ValueError(f"Unknown segment_mode: {segment_mode}")
-
-  rng = np.random.default_rng(42)
-  kv_seg = np.zeros(kv_seq_len, dtype=np.int32)
-  pos, seg_id = 0, 1
-  while pos < kv_seq_len:
-    r = rng.random()
-    if r < 0.72:
-      raw = int(np.exp(rng.uniform(np.log(400), np.log(2560))))
-    elif r < 0.89:
-      raw = int(rng.uniform(3072, 10240))
-    else:
-      raw = int(rng.uniform(400, 1444))
-    slen = int(np.clip((raw // 4) * 4, 400, 10240))
-    if pos + slen > kv_seq_len:
-      break
-    kv_seg[pos : pos + slen] = seg_id
-    pos += slen
-    seg_id += 1
-
-  start = min(q_seq_len, kv_seq_len - q_seq_len)
-  q_seg = kv_seg[start : start + q_seq_len]
-  q_seg_b = jnp.broadcast_to(jnp.asarray(q_seg)[None, :], (batch_size, q_seq_len))
-  kv_seg_b = jnp.broadcast_to(jnp.asarray(kv_seg)[None, :], (batch_size, kv_seq_len))
-  return q_seg_b, kv_seg_b
 
 
 def get_benchmark_func(
@@ -345,7 +310,7 @@ def main(argv):
       dtype=jnp.dtype(dtype),
   )
 
-  segment_ids = _make_segment_ids(
+  segment_ids = splash_segments.make_segment_ids(
       batch_size=bs,
       q_seq_len=q_seq_len,
       kv_seq_len=kv_seq_len,
