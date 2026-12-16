@@ -127,7 +127,8 @@ def test_compacted_slots_rotate_across_large_gaps():
 
 @pytest.mark.parametrize("compute", [128, 256])
 @pytest.mark.parametrize("pv_rowsum", [False, True])
-def test_online_forward_with_deferred_dkv_transpose(compute, pv_rowsum):
+@pytest.mark.parametrize("fwd_pipeline", [False, True])
+def test_online_forward_with_deferred_dkv_transpose(compute, pv_rowsum, fwd_pipeline):
   shape = (256, 1024)
   arrays, ids = _inputs(*shape, 72, 96)
   q, k, v, do = arrays
@@ -135,6 +136,11 @@ def test_online_forward_with_deferred_dkv_transpose(compute, pv_rowsum):
       72,
       max_logit_const=None,
       fwd_pv_rowsum=pv_rowsum,
+      fwd_carry=fwd_pipeline,
+      compact_stats_output=fwd_pipeline,
+      omit_unused_max_logits=fwd_pipeline,
+      fwd_q_layout=(sk.QKVLayout.HEAD_DIM_MINOR if fwd_pipeline else None),
+      use_experimental_scheduler=fwd_pipeline,
       block_kv_dkv_compute=compute,
       bwd_segment_schedule=True,
       bwd_compact_rows=True,

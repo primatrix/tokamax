@@ -62,6 +62,49 @@ kernel = sk.make_splash_mha_single_device(
   Both can change rounding; the latter also changes saved LSE. See the
   [coalescing measurements](#coalescing-active-kv-runs-and-using-spare-pv-columns).
 
+### P7 summary for the current mapping
+
+The following table records experiment `exp-52rx8kiexy` with
+`--xla_tpu_dvfs_p_state=7`, explicit MXU control disabled by default,
+`mixed_256k` segment IDs, forward tile `1024x4096x512`, and backward tile
+`1024x8192x1024`. The MXU bounds use the v7x nominal frequency of 2.203 GHz.
+
+| 指标 | Forward | Backward |
+| --- | ---: | ---: |
+| 有效计算理论下界 | 0.412 ms | 1.030 ms |
+| HBM 理论下界 | 0.043 ms | 0.717 ms |
+| 当前映射的 MXU 指令下界 | 1.759 ms | 4.057 ms |
+| XProf 实测 kernel | 2.988 ms | 4.803 ms |
+| XProf 实测整个设备执行 | 未采集 | 未采集 |
+| 端到端实测 | 3.680 ms | 6.070 ms |
+| Useful roofline | 11.19% | 16.96% |
+| 90% roofline 所需时间 | 0.458 ms | 1.144 ms |
+
+`端到端实测` uses the benchmark's synchronized host-side median.
+`Useful roofline` is `max(有效计算理论下界, HBM 理论下界) / 端到端实测`,
+matching the calculation used in the supplied table. The P7 run used
+`--check-full` and passed. A separate XProf device-lane trace was not saved
+for this run, so the device-execution row is left unfilled instead of
+reusing the previous experiment's values.
+
+### Matched P7 comparison
+
+The previous baseline experiment `exp-dkaslioobh` did not set a DVFS
+P-state. It was rerun with the same baseline code and arguments plus
+`--xla_tpu_dvfs_p_state=7` as experiment `exp-u4jizfee0l`. Compared with the
+current P7 result `exp-52rx8kiexy`, the matched comparison is below.
+
+| 阶段 | P7 优化前 kernel | P7 当前 kernel | kernel 提升 | P7 优化前端到端 | P7 当前端到端 | 端到端提升 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forward | 3.878 ms | 2.988 ms | 22.95% | 4.701 ms | 3.680 ms | 21.72% |
+| Backward | 5.204 ms | 4.803 ms | 7.70% | 6.475 ms | 6.070 ms | 6.25% |
+
+The backward geometry is the same `1024x8192x1024` in both P7 runs. The
+baseline uses its default forward tile, while the current result uses
+`1024x4096x512`, so the Forward comparison includes the tile change.
+The earlier comparison against the non-P7 table overstated the optimization
+gain because it mixed P-state and code changes.
+
 ### Reproduction and measurements
 
 Run from the checkout with the TPU extra installed. The tile order is
@@ -1001,3 +1044,41 @@ python -m pytest -q "$d/splash_attention_mask_test.py" \
   "$d/splash_attention_segment_backward_test.py" \
   tokamax/experimental/utils/tuning/tpu/splash_backward_benchmark_test.py
 ```
+
+## 2026-12-17 前向流水试验与 MXU bound
+
+本轮使用 `LIBTPU_INIT_ARGS=--xla_tpu_dvfs_p_state=7`，v7x 单逻辑设备，
+`Q=[8,32768,72]`、`K/V=[8,1048576,72]`、`mixed_256k` segment IDs，
+`1024x4096x512` 前向 tile。MXU 标称峰值使用 `1155e12 / 524288`，得到
+2.203 GHz。动态 segment schedule 每头有 473 个有效 compute subtile，
+其中 302 个是 full subtile。
+
+| 配置 | kernel 中位数 | MXU 指令下界 | 下界效率 | ΔVECTOR_ISSUE | ΔSCALAR_ISSUE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 原始 online path | 2.978 ms | 1.759 ms | 59.07% | 5.199M | 5.448M |
+| `fwd_carry` + Q head-minor + LP scheduler | 2.713 ms* | 1.759 ms | 64.83% | 4.804M | 5.051M |
+
+*2.713 ms 是一轮 13 次采样的最好中位数。独立 P7 复测为 2.754 ms，均未达到 90% 目标。
+
+90% 目标是 `1.759 / 0.9 = 1.954 ms`。本轮优化仍未达到这个目标。优化后的
+MXU 工作量没有变化，收益来自把 full 或 all-active KV loop 的 `m/l/o` 累加值
+作为 loop carry，减少每个 subtile 对 scratch 的重复读写，同时前向独立使用
+`HEAD_DIM_MINOR` 的 Q 布局和 LP LLO scheduler。`fwd_carry` 默认关闭，
+`fwd_q_layout` 默认保持调用方布局。
+
+同一作业的 ISA 和 counter 诊断如下。
+
+* `MATMUL_VREG` 仍然在两个 MXU 间均衡，两个 MXU 各有 3,874,816 个等价周期。
+* 优化后 `ΔVECTOR_ISSUE=4.804M`，仍高于 90% 预算 `4.305M`。
+* 优化后 `ΔSCALAR_ISSUE=5.051M`，也高于该预算。标量发射是更严格的前端约束。
+* `EUP_INSTRUCTION=2.422M`，`ERF_RESULT_WAIT=352`，所以指数单元等待不是主 bound。
+* `MRB_RESULT_WAIT` 从约 35K 降到约 5.9K，`VMEM_LOAD_SLOT_CONFLICT` 从约 75K
+  降到约 8.2K。这说明 carry 路径确实消除了部分 scratch 依赖，但剩余时间仍由
+  softmax 的 `vmax`、`vsub`、`vexp2`、`vmul`、mask 和地址发射共同决定。
+* 显式 `matmul_push_rhs`、`ACC`、`pop` 的前向试验最慢约 3.066 ms。它增加了
+  `vld/vpop` 和标量控制，未作为默认路径保留。
+* 两个 KV subtile 合并后约 2.798 ms。虽然 ISA 中 `vmax` 和 `vexp2` 数量下降，
+  更长依赖链和更差的矩阵流水抵消了收益。
+
+`fwd_full`、`fwd_partial`、`fwd_holes2` 以及 `empty` segment case 均完成了
+O 和 LSE 对照校验。启用 `fwd_carry` 的前反向 CPU 回归测试通过。

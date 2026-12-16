@@ -251,6 +251,10 @@ class SplashConfig:
   # compiler's MXU scheduling and is currently slower than the default path.
   bwd_mxu: str = "auto"
   enable_explicit_mxu: bool = False
+  # Keep online statistics and output live across consecutive KV subtiles.
+  fwd_carry: bool = False
+  # Override Q layout for the forward pass without changing dKV scheduling.
+  fwd_q_layout: QKVLayout | None = None
 
   def __post_init__(self):
     if self.bwd_mxu != "auto" and self.bwd_mxu not in _MXU_ROWS:
@@ -592,7 +596,7 @@ def flash_attention_kernel(
 
   def body(
       kv_compute_index,
-      _,
+      carry,
       has_partial_mask=False,
       apply_segment_mask: bool = True,
   ):
@@ -600,7 +604,10 @@ def flash_attention_kernel(
       kvmajor_body(kv_compute_index, has_partial_mask, apply_segment_mask)
       return
     slice_k = pl.ds(kv_compute_index * bkv_compute, bkv_compute)
-    m_prev, l_prev = m_scratch_ref[...], l_scratch_ref[...]
+    if carry is None:
+      m_prev, l_prev = m_scratch_ref[...], l_scratch_ref[...]
+    else:
+      m_prev, l_prev, o_prev = carry
     assert m_prev.shape == (bq, NUM_LANES)
     assert l_prev.shape == (bq, NUM_LANES)
 
@@ -690,7 +697,8 @@ def flash_attention_kernel(
     if max_logit_estimate is None:
       alpha = exp(m_prev - m_next)
       l_next = l_curr + alpha * l_prev
-      m_scratch_ref[...], l_scratch_ref[...] = m_next, l_next
+      if carry is None:
+        m_scratch_ref[...], l_scratch_ref[...] = m_next, l_next
     else:
       alpha = None
       l_scratch_ref[...] = l_curr + l_prev
@@ -704,6 +712,8 @@ def flash_attention_kernel(
     if max_logit_estimate is None:
       alpha_o = jnp.tile(alpha, (1, head_dim_v_repeats))
       alpha_o = alpha_o[..., : o_scratch_ref.shape[-1]]
+      if carry is not None:
+        return m_next, l_next, alpha_o * o_prev + o_curr
       o_scratch_ref[...] = alpha_o * o_scratch_ref[...] + o_curr
     else:
       o_scratch_ref[...] = o_scratch_ref[...] + o_curr
@@ -754,33 +764,33 @@ def flash_attention_kernel(
             jnp.logical_or(is_all_full, is_all_active_partial)
         )
 
-        @pl.when(is_all_full)
-        def _():
-          lax.fori_loop(
+        def run_dense(apply_segment_mask):
+          # A fully active program has no intervening writes from the sparse
+          # loop. Expose its recurrence to the scheduler without reordering KV.
+          state = None
+          if config.fwd_carry and max_logit_estimate is None and not native_layout:
+            state = m_scratch_ref[...], l_scratch_ref[...], o_scratch_ref[...]
+          state = lax.fori_loop(
               0,
               num_iters,
               partial(
                   body,
                   has_partial_mask=has_partial_mask,
-                  apply_segment_mask=False,
+                  apply_segment_mask=apply_segment_mask,
               ),
-              None,
+              state,
               unroll=config.fwd_kv_unroll,
           )
+          if state is not None:
+            m_scratch_ref[...], l_scratch_ref[...], o_scratch_ref[...] = state
+
+        @pl.when(is_all_full)
+        def _():
+          run_dense(False)
 
         @pl.when(is_all_active_partial)
         def _():
-          lax.fori_loop(
-              0,
-              num_iters,
-              partial(
-                  body,
-                  has_partial_mask=has_partial_mask,
-                  apply_segment_mask=True,
-              ),
-              None,
-              unroll=config.fwd_kv_unroll,
-          )
+          run_dense(True)
 
         @pl.when(has_empty)
         def _():
@@ -1249,6 +1259,8 @@ def _splash_attention_forward(
     max_logit_value: jax.Array | None = None,
     save_max_logits: bool = True,
 ) -> base.SplashCustomReturnType:
+  if config.fwd_q_layout is not None:
+    config = dataclasses.replace(config, q_layout=config.fwd_q_layout)
   native_layout = (
       _use_native_layout(
           config, q, k, v, segment_ids, mask_info, mask_function, is_mqa=is_mqa
