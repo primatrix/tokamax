@@ -72,6 +72,14 @@ def test_segment_backward(case, compact):
     np.testing.assert_array_equal(np.asarray(grad)[:, unused], 0)
 
 
+@pytest.mark.parametrize(
+    ("nq", "nk", "expected"),
+    [(256, 4096, True), (257, 4096, False), (256, 4097, False)],
+)
+def test_dkv_packing_capacity(nq, nk, expected):
+  assert sk._can_pack_dkv(nq, nk) is expected
+
+
 @pytest.mark.parametrize("n", [1, 2, 6, 8])
 def test_schedule_preserves_matches_and_empty_rows(n):
   qs = jnp.repeat(jnp.array([-1, 0, 1, 257], jnp.int32), 128)
@@ -128,7 +136,10 @@ def test_compacted_slots_rotate_across_large_gaps():
 @pytest.mark.parametrize("compute", [128, 256])
 @pytest.mark.parametrize("pv_rowsum", [False, True])
 @pytest.mark.parametrize("fwd_pipeline", [False, True])
-def test_online_forward_with_deferred_dkv_transpose(compute, pv_rowsum, fwd_pipeline):
+@pytest.mark.parametrize("pack_rowsum", [False, True])
+def test_online_forward_with_deferred_dkv_transpose(
+    compute, pv_rowsum, fwd_pipeline, pack_rowsum
+):
   shape = (256, 1024)
   arrays, ids = _inputs(*shape, 72, 96)
   q, k, v, do = arrays
@@ -137,6 +148,7 @@ def test_online_forward_with_deferred_dkv_transpose(compute, pv_rowsum, fwd_pipe
       max_logit_const=None,
       fwd_pv_rowsum=pv_rowsum,
       fwd_carry=fwd_pipeline,
+      fwd_pack_rowsum=pack_rowsum,
       compact_stats_output=fwd_pipeline,
       omit_unused_max_logits=fwd_pipeline,
       fwd_q_layout=(sk.QKVLayout.HEAD_DIM_MINOR if fwd_pipeline else None),
