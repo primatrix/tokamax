@@ -704,7 +704,14 @@ def flash_attention_kernel(
     qk = apply_mask_and_soft_cap()
 
     if max_logit_estimate is None:
-      m_curr = qk.max(axis=-1)[:, None]  # pytype: disable=attribute-error
+      if groups_per_window == 4 and bkv_compute == 4 * NUM_LANES:
+        # Fold four lane groups into one before the cross-lane reduction.
+        split = 2 * NUM_LANES
+        half = jnp.maximum(qk[:, :split], qk[:, split:])
+        quarter = jnp.maximum(half[:, :NUM_LANES], half[:, NUM_LANES:])
+        m_curr = quarter.max(axis=-1, keepdims=True)
+      else:
+        m_curr = qk.max(axis=-1)[:, None]  # pytype: disable=attribute-error
       assert m_curr.shape == (bq, 1)
       m_next = jnp.maximum(m_prev, m_curr)
       assert m_next.shape == (bq, NUM_LANES)
@@ -963,7 +970,17 @@ def flash_attention_kernel(
         def _():
           run_window(has_partial_mask, 8 * i, word)
 
-      lax.fori_loop(0, groups_per_window, run_eight, None, unroll=False)
+      if groups_per_window == 4:
+        # Each word holds two groups. Trim only the empty suffix, keeping
+        # holes and the sign bit of the last subtile in each word intact.
+        group_count = jnp.where(
+            upper != 0,
+            jnp.where((upper >> 16) != 0, 4, 3),
+            jnp.where((states >> 16) != 0, 2, 1),
+        )
+      else:
+        group_count = groups_per_window
+      lax.fori_loop(0, group_count, run_eight, None, unroll=False)
     elif align_subtiles:
       run_window(has_partial_mask, packed_mask=states)
     elif subtile_mask_ref is not None:
