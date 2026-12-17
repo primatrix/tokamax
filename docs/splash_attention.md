@@ -64,7 +64,7 @@ kernel = sk.make_splash_mha_single_device(
 
 ### P7 summary for the current mapping
 
-The following table records experiment `exp-5815iqwjcj` with
+The following table records experiment `exp-cfmz1r6wni` with
 `--xla_tpu_dvfs_p_state=7`, explicit MXU control disabled by default,
 `mixed_256k` segment IDs, forward tile `1024x16384x512`, and backward tile
 `1024x4096x1024`. The MXU bounds use the v7x nominal frequency of 2.203 GHz.
@@ -75,12 +75,12 @@ The following table records experiment `exp-5815iqwjcj` with
 | HBM 理论下界 | 0.043 ms | 0.717 ms |
 | 当前映射的 MXU 指令下界 | 1.759 ms | 4.057 ms |
 | 当前物理分配下界 | 1.759 ms | 4.234 ms |
-| XProf 实测 kernel | 2.272 ms | 4.832 ms |
+| XProf 实测 kernel | 2.265 ms | 4.834 ms |
 | MXU 指令下界效率 | 77.66% | 83.97% |
 | 90% MXU 效率所需时间 | 1.954 ms | 4.508 ms |
 | XProf 实测整个设备执行 | 未采集 | 未采集 |
-| 端到端实测 | 3.031 ms | 6.114 ms |
-| Useful roofline | 13.59% | 16.84% |
+| 端到端实测 | 2.979 ms | 6.061 ms |
+| Useful roofline | 13.83% | 16.99% |
 | 90% roofline 所需时间 | 0.458 ms | 1.144 ms |
 
 `端到端实测` uses the benchmark's synchronized host-side median.
@@ -1193,7 +1193,7 @@ LIBTPU_INIT_ARGS=--xla_tpu_dvfs_p_state=7 python -m \
 
 ### 32 子块窗口的 P7 验证
 
-`exp-5815iqwjcj` 沿用上面的复现命令，将 `--forward-tile` 改为
+`exp-cfmz1r6wni` 沿用上面的复现命令，将 `--forward-tile` 改为
 `1024x16384x512`。每个 DMA 窗口用两个 int32 分别保存低、高 16 个子块的
 状态。外层循环复用四次 8 子块的计算逻辑。`--check-full` 的 9 组 dQ、dK、dV
 相对 L2 误差均小于 0.315%。同机原型对照 `exp-vvdga8omn5` 中 9 组 O、LSE
