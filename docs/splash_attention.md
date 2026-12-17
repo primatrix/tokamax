@@ -64,9 +64,9 @@ kernel = sk.make_splash_mha_single_device(
 
 ### P7 summary for the current mapping
 
-The following table records experiment `exp-s5zpbhpbsb` with
+The following table records experiment `exp-5815iqwjcj` with
 `--xla_tpu_dvfs_p_state=7`, explicit MXU control disabled by default,
-`mixed_256k` segment IDs, forward tile `1024x8192x512`, and backward tile
+`mixed_256k` segment IDs, forward tile `1024x16384x512`, and backward tile
 `1024x4096x1024`. The MXU bounds use the v7x nominal frequency of 2.203 GHz.
 
 | 指标 | Forward | Backward |
@@ -75,12 +75,12 @@ The following table records experiment `exp-s5zpbhpbsb` with
 | HBM 理论下界 | 0.043 ms | 0.717 ms |
 | 当前映射的 MXU 指令下界 | 1.759 ms | 4.057 ms |
 | 当前物理分配下界 | 1.759 ms | 4.234 ms |
-| XProf 实测 kernel | 2.286 ms | 4.832 ms |
-| MXU 指令下界效率 | 76.95% | 83.97% |
+| XProf 实测 kernel | 2.272 ms | 4.832 ms |
+| MXU 指令下界效率 | 77.43% | 83.97% |
 | 90% MXU 效率所需时间 | 1.954 ms | 4.508 ms |
 | XProf 实测整个设备执行 | 未采集 | 未采集 |
-| 端到端实测 | 3.031 ms | 6.100 ms |
-| Useful roofline | 13.59% | 16.88% |
+| 端到端实测 | 3.031 ms | 6.114 ms |
+| Useful roofline | 13.59% | 16.84% |
 | 90% roofline 所需时间 | 0.458 ms | 1.144 ms |
 
 `端到端实测` uses the benchmark's synchronized host-side median.
@@ -1191,26 +1191,36 @@ LIBTPU_INIT_ARGS=--xla_tpu_dvfs_p_state=7 python -m \
   fwd_edge fwd_edge8 --check-full
 ```
 
-### Latest 32-subtile forward validation
+### 32 子块窗口的 P7 验证
 
-The latest P7 verification is `exp-5815iqwjcj`. It uses the current working
-code, `LIBTPU_INIT_ARGS=--xla_tpu_dvfs_p_state=7`, and forward tile
-`1024x16384x512`. The nine segment-ID cases and `--check-full` passed. For
-`mixed_256k`, the forward kernel is 2.2716 ms against an MXU instruction floor
-of 1.7589 ms, giving 77.43% floor efficiency. The 90% target is 1.9543 ms, so
-0.3173 ms remains to reach that target.
+`exp-5815iqwjcj` 沿用上面的复现命令，将 `--forward-tile` 改为
+`1024x16384x512`。每个 DMA 窗口用两个 int32 分别保存低、高 16 个子块的
+状态。外层循环复用四次 8 子块的计算逻辑。`--check-full` 的 9 组 dQ、dK、dV
+相对 L2 误差均小于 0.315%。同机原型对照 `exp-vvdga8omn5` 中 9 组 O、LSE
+与 16 子块版本逐位一致。
 
-| Forward mapping | Kernel ms | MXU floor ms | Floor efficiency | Live windows/head |
-| --- | ---: | ---: | ---: | ---: |
-| 16 subtile | 2.2858 | 1.7589 | 76.95% | 43 |
-| 32 subtile | 2.2716 | 1.7589 | 77.43% | 32 |
+| mixed_256k | 窗口数/头 | kernel ms | wrapper ms | MXU 下界 ms | 下界效率 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16 子块 | 43 | 2.2858 | 3.0313 | 1.7589 | 76.95% |
+| 32 子块 | 32 | 2.2716 | 3.0306 | 1.7589 | 77.43% |
 
-The wider window saves 0.0142 ms, or 0.62%, while retaining the same MXU work.
-The remaining gap is issue and scheduling overhead. In the 32-subtile
-`mixed_256k` run, the dynamic forward deltas were 5.072M vector issues and
-5.260M scalar issues, compared with 4.305M cycles allowed by the 90% budget.
-The two MXUs were busy for 35.789M and 0.788M cycles respectively. The main
-limitation is therefore front-end issue and pairing around online softmax,
-MRB result reads, and VMEM traffic. `MRB_RESULT_WAIT` was 22.0K cycles,
-`MATMUL_PATH_RESERVED` was 83.2K, and `ERF_RESULT_WAIT` was only 1.2K, so
-waiting for the exponential unit is not the dominant issue.
+窗口加宽后 kernel 缩短 0.62%，wrapper 基本持平。每头仍有 473 个计算子块，
+其中 302 个 full。两个 MXU 各分配 3,874,816 周期。达到 90% 需将 kernel
+缩短到 1.9543 ms，还差 0.3173 ms。反向两个 MXU 各分配 9,326,592 和
+8,549,376 周期，表中的物理分配下界按较大值计算。
+
+以下计数均为 `mixed_256k` 的 forward step 减去 `empty`。`MXU_BUSY_1/2`
+分别统计恰好一个、两个 MXU 在忙的周期。`MXU_BUSY_0` 包含主机等待时间。
+
+* 向量、标量发射分别为 4.362M、4.393M，分别超出 4.305M 目标预算约
+  56K、88K。单忙和双忙分别为 0.788M、3.481M，合计 4.269M。按当前配对
+  程度，目标只允许约 36.5K 双空闲周期。发射与矩阵工作会重叠。
+* `MATMUL_PATH_RESERVED` 为 83.2K，`MRB_RESULT_WAIT` 为 22.0K，
+  `ERF_RESULT_WAIT` 为 704，`VMEM_LOAD_SLOT_CONFLICT` 为 11.3K。
+  正式作业的前向 ISA 有 52,649 个静态 bundle，`vmatmul` 仍为 8,512 / 8,384，
+  `vpop_mrb` 44,800，`vpop_erf` 28,288，spill 读写分别为 40,961 / 39,195。
+  窗口变更基本只减少标量调度，在线 softmax 和 PV 的发射压力仍在。
+* 同一 DMA 内从 8 增到 16 个活跃子块，full、edge、partial 的增量效率
+  分别为 87.74%、85.03%、78.21%。对应每组标量发射为 8,832、9,140、9,994，
+  90% 的预算约为 9,102 周期。即使省下窗口的固定开销，partial 的发射量
+  仍超预算约 9.8%。
