@@ -64,20 +64,23 @@ kernel = sk.make_splash_mha_single_device(
 
 ### P7 summary for the current mapping
 
-The following table records experiment `exp-52rx8kiexy` with
+The following table records experiment `exp-s5zpbhpbsb` with
 `--xla_tpu_dvfs_p_state=7`, explicit MXU control disabled by default,
-`mixed_256k` segment IDs, forward tile `1024x4096x512`, and backward tile
-`1024x8192x1024`. The MXU bounds use the v7x nominal frequency of 2.203 GHz.
+`mixed_256k` segment IDs, forward tile `1024x8192x512`, and backward tile
+`1024x4096x1024`. The MXU bounds use the v7x nominal frequency of 2.203 GHz.
 
 | 指标 | Forward | Backward |
 | --- | ---: | ---: |
 | 有效计算理论下界 | 0.412 ms | 1.030 ms |
 | HBM 理论下界 | 0.043 ms | 0.717 ms |
 | 当前映射的 MXU 指令下界 | 1.759 ms | 4.057 ms |
-| XProf 实测 kernel | 2.988 ms | 4.803 ms |
+| 当前物理分配下界 | 1.759 ms | 4.234 ms |
+| XProf 实测 kernel | 2.286 ms | 4.832 ms |
+| MXU 指令下界效率 | 76.95% | 83.97% |
+| 90% MXU 效率所需时间 | 1.954 ms | 4.508 ms |
 | XProf 实测整个设备执行 | 未采集 | 未采集 |
-| 端到端实测 | 3.680 ms | 6.070 ms |
-| Useful roofline | 11.19% | 16.96% |
+| 端到端实测 | 3.031 ms | 6.100 ms |
+| Useful roofline | 13.59% | 16.88% |
 | 90% roofline 所需时间 | 0.458 ms | 1.144 ms |
 
 `端到端实测` uses the benchmark's synchronized host-side median.
@@ -87,20 +90,20 @@ matching the calculation used in the supplied table. The P7 run used
 for this run, so the device-execution row is left unfilled instead of
 reusing the previous experiment's values.
 
-### Matched P7 comparison
+### Earlier matched P7 comparison
 
 The previous baseline experiment `exp-dkaslioobh` did not set a DVFS
 P-state. It was rerun with the same baseline code and arguments plus
 `--xla_tpu_dvfs_p_state=7` as experiment `exp-u4jizfee0l`. Compared with the
-current P7 result `exp-52rx8kiexy`, the matched comparison is below.
+earlier P7 result `exp-52rx8kiexy`, the matched comparison is below.
 
-| 阶段 | P7 优化前 kernel | P7 当前 kernel | kernel 提升 | P7 优化前端到端 | P7 当前端到端 | 端到端提升 |
+| 阶段 | P7 优化前 kernel | P7 当时 kernel | kernel 提升 | P7 优化前端到端 | P7 当时端到端 | 端到端提升 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Forward | 3.878 ms | 2.988 ms | 22.95% | 4.701 ms | 3.680 ms | 21.72% |
 | Backward | 5.204 ms | 4.803 ms | 7.70% | 6.475 ms | 6.070 ms | 6.25% |
 
 The backward geometry is the same `1024x8192x1024` in both P7 runs. The
-baseline uses its default forward tile, while the current result uses
+baseline uses its default forward tile, while the earlier result uses
 `1024x4096x512`, so the Forward comparison includes the tile change.
 The earlier comparison against the non-P7 table overstated the optimization
 gain because it mixed P-state and code changes.
@@ -1004,9 +1007,10 @@ little room for gaps. Per-subtile `CYCLES - SYNC_WAIT` increases from 4949
 in the marginal control to 5148 for mixed versus a 5120-cycle assigned
 budget. These step-wide deltas suggest sensitivity to program boundaries,
 issue and pipeline drains. They cannot establish a purely MXU-bound mixed
-kernel or identify every idle cycle. The P7 forward control took 2.988 ms
-(58.9% nominal). Its 5.199M extra vector bundles already exceed the 4.305M
-budget, consistent with the online softmax issue analysis above.
+kernel or identify every idle cycle. The earlier 4096-window P7 control took 2.988 ms (58.9% nominal). The latest
+8192-window path is reported in the dated section below. The earlier control
+had 5.199M extra vector bundles, already above the 4.305M 90% budget, consistent
+with the online softmax issue analysis above.
 
 Run one variant per process to apply `--check-full` to every variant.
 Pass `--enable-explicit-mxu` for the explicit variants only.
@@ -1100,3 +1104,89 @@ The output and LSE matched the reference on `empty`, `mixed_256k`, `fwd_full`,
 separate denominator update. Scalar address and loop control, softmax
 `vmax/vsub/vexp2/vmul`, and MRB readout remain above the 90% budget. This path
 therefore remains opt-in and does not claim the 90% target.
+
+### 前向 KV 窗口对齐与连续子块分组
+
+`fwd_align_subtiles` 将 KV DMA 起点移到首个有效计算子块的位置。只在外侧两个
+窗口均为空时移动，防止跨界丢失或重复计算。`fwd_coalesce_subtiles` 将连续
+子块按 8、4、2、1 分组，按 KV 原顺序更新在线 softmax。两个选项默认关闭。
+这条路径要求 FullMask、共享一维 segment ID、MHA、sequence-minor K/V 和
+`fwd_pack_rowsum`。不满足条件时沿用原调度。
+
+每个子块用两位表示空、部分命中或完全命中。8 个子块时，状态位放在窗口
+索引的高 16 位。16 个子块时，状态单独占一个 int32，外层循环复用两次
+8 子块调度，避免整段 ISA 展开两遍。如果首组由一个 partial 接七个 full
+组成，最低 16 位为 `0xAAA9`。此时直接用第一块的 PV 初始化分子和分母，
+不再读写清零的累加器。只有 Q 行的第一个 program 可以走这个分支。
+
+#### P7 实测
+
+作业 `exp-s5zpbhpbsb` 使用 v7x、`Q=[8,32768,72]`、`K/V=[8,1048576,72]`、
+BF16 输入和 FP32 缩放。下表采用 13 次 XProf XLA Ops 的 kernel 时间中位数。
+标称频率按 `1155e12 / 524288` 换算为约 2.203 GHz。`--assume-clock-ghz 2.2`
+另行输出假设时钟下的结果，未测量实际主频。动态计数取整个 step 与 `empty`
+的差值，包含动态调度差异。时间列不减 `empty`。
+
+| segment case | kernel ms | MXU 下界 ms | 下界效率 | Δvector issue M | Δscalar issue M | 单忙 / 双忙 M 周期 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| empty | 0.2291 | 0 | — | — | — | — |
+| mixed_256k | 2.2858 | 1.7589 | 76.95% | 4.363 | 4.425 | 0.789 / 3.480 |
+| fwd_full | 2.3135 | 1.9039 | 82.30% | 4.517 | 4.530 | 0.606 / 3.891 |
+| fwd_edge | 2.3299 | 1.9039 | 81.72% | 4.577 | 4.590 | 0.680 / 3.854 |
+| fwd_partial | 2.5824 | 1.9039 | 73.73% | 5.112 | 5.125 | 1.391 / 3.499 |
+| fwd_holes2 | 3.0773 | 1.9039 | 61.87% | 5.250 | 5.701 | 1.409 / 3.490 |
+
+`mixed_256k` 的 wrapper 为 3.0313 ms。4096 到 8192 的窗口变更将每头有效
+窗口从 72 减至 43，计算子块保持 473 个，其中 302 个 full。首组直接初始化
+在 `exp-cn3u83bgbj` 同作业中将 kernel 从 2.3234 ms 降到 2.2857 ms，6 种输入
+的 O、LSE 均逐位一致。正式作业的 `--check-full` 对照的是 dQ、dK、dV，
+9 种输入最大相对 L2 误差小于 0.315%。
+
+#### 内循环与固定开销
+
+`fwd_full8` 和 `fwd_full` 分别启用 8 和 16 个子块。`edge` 每 8 个子块的
+首个 token 设为不匹配，`partial` 每个子块的首个 token 设为不匹配。
+每个 Q 块都只需一次 8192 窗口。`FORWARD_MARGINAL` 对比同一作业的两次
+测量，校验 DMA 指令数不变、矩阵指令和 busy 周期相符。增量对应 256 组，
+共 0.9520 ms 的 MXU 下界，每组 8192 周期，90% 预算约 9102 周期。
+
+| 条件 | 8 子块 ms | 16 子块 ms | 增量 ms | 增量效率 | 每组 vector / scalar issue |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| full | 1.2296 | 2.3135 | 1.0839 | 87.83% | 8822 / 8832 |
+| edge | 1.2101 | 2.3299 | 1.1198 | 85.01% | 9129 / 9139 |
+| partial | 1.3648 | 2.5824 | 1.2176 | 78.18% | 9984 / 9994 |
+
+#### ISA 和动态计数器
+
+* 两个 MXU 的动态工作量分别为 `230912 × 8 + 506880 × 4` 和
+  `253440 × 8 + 461824 × 4`，均为 3,874,816 周期。按 90% 计算的预算为
+  4,305,351 周期或 1.9543 ms。标量和向量发射需求分别超约 120K 和 58K，
+  两者可重叠，不能相加。单忙加双忙约 4.269M，按目前重叠程度只剩约 36K
+  周期可容纳双 MXU 都空闲的时间。当前 kernel 距目标还需缩短 0.3315 ms。
+* 本作业前向 `final_bundles` 有 52,637 个静态 bundle，含互斥分支。16,896 条
+  `vmatmul` 分配为 8,512 / 8,384。78,856 条 `vpop` 中有 44,800 条 MRB 和
+  28,288 条 ERF 读出。59,375 条 `vld` 和 49,059 条 `vst` 中，分别有 40,961 和
+  39,195 条访问 spill 区。静态次数不能当作某一输入的执行次数。
+* v7x 的 `vpop` 共用 `vr0/vr1`，`vexp2` 使用 `va3`。在线 softmax 需要在
+  最大值规约之后再次读取 logits。一个 `1024 × 512` FP32 tile 对应 512 个
+  `8 × 128` 向量，超过 64 个 VREG。PV 将 512 归约维分成两个 256 的部分积，
+  再读出并相加。读出、向量运算和溢出访存占用发射槽。`MATMUL_PATH_RESERVED`
+  约 84K，`MRB_RESULT_WAIT` 约 22K，`ERF_RESULT_WAIT` 704，VMEM load conflict
+  约 11K。单靠消除指数等待或 VMEM 冲突无法补足差距。
+* `exp-fxc5fcbd7k` 将 QK 提前两个子块后，单忙从 789K 降到 324K，
+  `VLD_INSTRUCTION_0` 从 3.016M 升至 3.275M，`VST_INSTRUCTION` 从 2.684M 升至
+  2.872M，耗时从 2.2887 ms 变为 2.2879 ms。该试验未合入。当前主要限制来自
+  向量与标量指令发射、结果读出和累加器的调度，分段 mask 和短运行段会加重压力。
+
+复现命令如下。额外保存 `final_bundles.txt` 后，可用同一模块的
+`--summarize-isa <目录>` 统计静态指令。
+
+```sh
+LIBTPU_INIT_ARGS=--xla_tpu_dvfs_p_state=7 python -m \
+  tokamax.experimental.utils.tuning.tpu.splash_backward_benchmark \
+  --variants compact_q4 --forward-tile 1024x8192x512 --tiles 1024x4096x1024 \
+  --fwd-vmem-mib 54 --bwd-vmem-mib 54 --repeats 13 --assume-clock-ghz 2.2 \
+  --kernel-profile --fwd-pack-rowsum --fwd-align-subtiles --fwd-coalesce-subtiles \
+  --cases empty mixed_256k fwd_full fwd_partial fwd_holes2 fwd_full8 fwd_partial8 \
+  fwd_edge fwd_edge8 --check-full
+```
