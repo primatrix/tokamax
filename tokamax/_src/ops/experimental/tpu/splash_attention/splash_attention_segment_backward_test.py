@@ -80,6 +80,149 @@ def test_dkv_packing_capacity(nq, nk, expected):
   assert sk._can_pack_dkv(nq, nk) is expected
 
 
+def test_next_subtile_group_all_nonempty_words():
+  # All 3**8 - 1 legal nonempty windows, including runs after holes.
+  offsets = np.arange(8, dtype=np.int32)
+  states = (np.arange(1, 3**8, dtype=np.int32)[:, None] // 3**offsets) % 3
+  words = np.sum(states << (2 * offsets), axis=1, dtype=np.int32)
+  t, four, two, full, remaining = sk._next_subtile_group(jnp.asarray(words))
+  start = np.argmax(states != 0, axis=1)
+  suffix = np.pad(states, ((0, 0), (0, 1)))
+  end = np.argmax((suffix == 0) & (np.arange(9) >= start[:, None]), axis=1)
+  width = np.where(end - start >= 4, 4, np.where(end - start >= 2, 2, 1))
+  np.testing.assert_array_equal(t, start)
+  np.testing.assert_array_equal(four, width == 4)
+  np.testing.assert_array_equal(two, width == 2)
+  prefix = (offsets >= start[:, None]) & (offsets < start[:, None] + 3)
+  np.testing.assert_array_equal(full, np.sum(prefix & (states == 2), axis=1) == 3)
+  tail = np.where(offsets >= (start + width)[:, None], states, 0)
+  np.testing.assert_array_equal(remaining, np.sum(tail << (2 * offsets), axis=1))
+
+
+@pytest.mark.parametrize("width", [8, 16])
+def test_align_subtile_windows_preserves_states(width):
+  # Exercise every shift across word boundaries, including bit 31, both
+  # physical edges where shifting is unsafe, and a completely empty row.
+  states = np.zeros((width + 3, 4 * width), np.int32)
+  for offset in range(width):
+    states[offset, width + offset] = 1
+    states[offset, 2 * width - 1] = 2
+    states[offset, 2 * width:3 * width] = [2, 1, 2, 0, 1, 0, 2, 2] * (width // 8)
+  states[width, [3, width + 3]] = 2
+  states[width + 1, [width + 5, -1]] = 1
+  shifts = 2 * np.arange(width, dtype=np.int32)
+  words = np.bitwise_or.reduce(states.reshape(-1, 4, width) << shifts, axis=-1)
+  starts, shifted = sk._align_subtile_windows(jnp.asarray(words), width)
+  starts = np.asarray(starts)
+  np.testing.assert_array_equal(starts[:width, 1], width + np.arange(width))
+  np.testing.assert_array_equal(starts[width:, 1], width)
+  assert np.all((starts >= 0) & (starts + width <= states.shape[1]))
+  values = (np.asarray(shifted)[..., None] >> shifts) & 3
+  indices = starts[..., None] + np.arange(width)
+  for row, moved, positions in zip(states, values, indices):
+    np.testing.assert_array_equal(positions[moved != 0], np.flatnonzero(row))
+    np.testing.assert_array_equal(moved[moved != 0], row[row != 0])
+
+
+@pytest.mark.parametrize(
+    "mode", ["mha", "mqa", "gqa", "sinks", "sparse", "fixed", "four", "wide"]
+)
+def test_aligned_forward_and_fallbacks(mode):
+  shape = (256, 4096)
+  (q, k, v, _), _ = _inputs(*shape, 72, 72, mode)
+  # A full last subtile sets bit 31 of the packed entry. The second Q row
+  # has no matches and must still initialize and store its output and LSE.
+  ids = sk.SegmentIds(
+      jnp.arange(256, dtype=jnp.int32) // 128,
+      jnp.full(4096, -1, jnp.int32).at[11 * 128 + 5:21 * 128].set(0),
+  )
+  mask = sk.mask_lib.FullMask(shape)
+  if mode == "sparse":
+    mask = np.ones(shape, bool)
+    mask[:, 2048:3072] = False
+  sinks = jnp.zeros(2, jnp.float32) if mode == "sinks" else None
+  factory = (sk.make_splash_mqa_single_device if mode == "mqa"
+             else sk.make_splash_mha_single_device)
+
+  def run(align, coalesce=False):
+    config = _config(
+        72, block_kv=2048 if mode == "wide" else 1024,
+        block_kv_compute=256 if mode == "four" else 128,
+        max_logit_const=0.0 if mode == "fixed" else None,
+        fwd_pack_rowsum=True, fwd_align_subtiles=align,
+        fwd_coalesce_subtiles=coalesce,
+    )
+    kernel = factory(mask, config=config, save_residuals=True)
+    out, stats = kernel(q, k, v, ids, sinks)
+    return out, stats["logsumexp"], stats["max_logits"]
+
+  reference = run(False)
+  for coalesce in (False, True):
+    for actual, expected in zip(run(True, coalesce), reference):
+      np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("carry", [False, True])
+@pytest.mark.parametrize("width", [8, 16])
+def test_grouped_forward_mixed_runs(carry, width):
+  shape = (128, 4096)
+  (q, k, v, _), _ = _inputs(*shape, 72, 72)
+  # Include a four-run ending in a partial, a pair after a hole, an isolated
+  # high bit, two partial boundaries, and a partial inside a dense window.
+  states = np.array([
+      [2, 2, 2, 1, 0, 1, 2, 0],
+      [0, 1, 2, 1, 2, 0, 0, 2],
+      [1, 2, 2, 2, 2, 2, 2, 1],
+      [2, 2, 2, 1, 2, 2, 2, 2],
+  ])
+  live = (states[..., None] == 2) | (
+      (states[..., None] == 1) & (np.arange(128) >= 17)
+  )
+  ids = sk.SegmentIds(jnp.ones(128, jnp.int32), jnp.where(live.ravel(), 1, -1))
+
+  def run(enabled):
+    cfg = _config(
+        72, max_logit_const=None, block_kv=width * 128, fwd_pack_rowsum=True,
+        fwd_align_subtiles=enabled, fwd_coalesce_subtiles=enabled,
+        fwd_carry=carry, compact_stats_output=True,
+        fwd_q_layout=sk.QKVLayout.HEAD_DIM_MINOR,
+    )
+    kernel = sk.make_splash_mha_single_device(
+        sk.mask_lib.FullMask(shape), config=cfg, save_residuals=True
+    )
+    out, stats = kernel(q, k, v, ids)
+    return out, stats["logsumexp"], stats["max_logits"]
+
+  for actual, expected in zip(run(True), run(False)):
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("end", [8, 16, 24])
+def test_seed_forward_once_and_keep_high_half(end):
+  shape = (128, 4096)
+  (q, k, v, _), _ = _inputs(*shape, 72, 72)
+  # Repeat the same pattern at the next DMA. Only the first occurrence
+  # can discard the previous accumulator. A full high half sets bit 31.
+  pos = jnp.arange(shape[1])
+  live = (pos < end * 128) & (pos % 2048 >= 17)
+  ids = sk.SegmentIds(jnp.ones(128, jnp.int32), jnp.where(live, 1, -1))
+
+  def run(grouped):
+    cfg = _config(
+        72, max_logit_const=None, block_kv=2048, fwd_pack_rowsum=True,
+        fwd_align_subtiles=True, fwd_coalesce_subtiles=grouped,
+        fwd_q_layout=sk.QKVLayout.HEAD_DIM_MINOR,
+    )
+    kernel = sk.make_splash_mha_single_device(
+        sk.mask_lib.FullMask(shape), config=cfg, save_residuals=True
+    )
+    out, stats = kernel(q, k, v, ids)
+    return out, stats["logsumexp"], stats["max_logits"]
+
+  for actual, expected in zip(run(True), run(False)):
+    np.testing.assert_array_equal(actual, expected)
+
+
 @pytest.mark.parametrize("n", [1, 2, 6, 8])
 def test_schedule_preserves_matches_and_empty_rows(n):
   qs = jnp.repeat(jnp.array([-1, 0, 1, 257], jnp.int32), 128)

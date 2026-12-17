@@ -15,6 +15,7 @@
 
 """Tests for the v7x issue-rate benchmark and controlled ID distributions."""
 
+import json
 import sys
 
 import jax.numpy as jnp
@@ -77,18 +78,76 @@ def test_profile_uses_device_kernel_and_normalizes_step_totals():
 
 
 @pytest.mark.parametrize(
-    "case,programs,full",
-    [("fwd_full", 2, 16), ("fwd_partial", 2, 0), ("fwd_holes2", 8, 16)],
+    "case,programs,live,full",
+    [
+        ("fwd_full", 2, 16, 16), ("fwd_partial", 2, 16, 0),
+        ("fwd_edge", 2, 16, 14), ("fwd_holes2", 8, 16, 16),
+        ("fwd_full8", 1, 8, 8), ("fwd_partial8", 1, 8, 0),
+        ("fwd_edge8", 1, 8, 7),
+    ],
 )
-def test_forward_probes_hold_matrix_work_fixed(case, programs, full):
+def test_forward_probe_work(case, programs, live, full):
   config = bench.sk.SplashConfig(
       block_q=128, block_kv=1024, block_kv_compute=128
   )
   seg = bench._segments(case, config, 128, 8192)
   work = bench.forward_tile_work(config, seg)
-  assert work["forward_tiles_per_head"] == 16
+  assert work["forward_tiles_per_head"] == live
   assert work["forward_full_tiles_per_head"] == full
   assert np.any(np.asarray(seg.kv).reshape(-1, 1024) == 1, axis=1).sum() == programs
+
+
+@pytest.mark.parametrize("case", bench._FWD_PROBES + ("empty",))
+def test_double_window_keeps_forward_groups_and_segment_ids(case):
+  def workload(width):
+    cfg = bench.sk.SplashConfig(
+        block_q=128, block_kv=width * 128, block_kv_compute=128,
+        k_layout=bench.sk.QKVLayout.SEQ_MINOR,
+        v_layout=bench.sk.QKVLayout.SEQ_MINOR,
+        fwd_pack_rowsum=True, fwd_align_subtiles=True, fwd_coalesce_subtiles=True,
+    )
+    ids = bench._segments(case, cfg, 128, 8192)
+    return ids.kv, bench.forward_tile_work(cfg, ids)
+
+  ids, narrow = workload(8)
+  wide_ids, wide = workload(16)
+  np.testing.assert_array_equal(ids, wide_ids)
+  assert wide["forward_live_windows_per_head"] == (
+      narrow["forward_live_windows_per_head"] + 1
+  ) // 2
+  assert narrow["forward_groups_per_head"] == wide["forward_groups_per_head"]
+  assert wide["forward_empty_rows_per_head"] == int(case == "empty")
+  groups = wide["forward_groups_per_head"]
+  assert sum(w * n for w, n in groups.items()) == wide["forward_tiles_per_head"]
+
+
+def test_forward_marginal_requires_equal_dma_and_matching_mxu_work():
+  peak = 524_288 * 2e9
+
+  def record(n):
+    return dict(
+        case="fwd_full8" if n == 8 else "fwd_full", forward_tile="1024x8192x512",
+        forward_live_windows_per_head=1, forward_tiles_per_head=n,
+        forward_kernel_ms=0.1 + n * 0.001, forward_estimated_mxu_ms=n * 1024 / 2e6,
+        forward_step_counters=dict(
+            DMA_SIMPLE_INSTRUCTION=2, DMA_STRIDED_INSTRUCTION=4,
+            VECTOR_ISSUE=512 + n * 1100, SCALAR_ISSUE=256 + n * 1110,
+            MXU_BUSY_1=128 * n, MXU_BUSY_2=960 * n,
+            MATMUL_VREG_BF16_MXU_0=64 * n, MATMUL_VREG_BF16_MXU_1=64 * n,
+            MATMUL_VREG_F32_MXU_0=128 * n, MATMUL_VREG_F32_MXU_1=128 * n,
+        ),
+    )
+
+  short, long = record(8), record(16)
+  delta = bench._forward_group_delta(short, long, 1, peak)
+  assert delta["cycles_per_group"] == 8192
+  assert delta["marginal_mxu_pct"] == pytest.approx(51.2)
+  assert delta["per_group"]["VECTOR_ISSUE"] == 8800
+  for key in ("DMA_SIMPLE_INSTRUCTION", "DMA_STRIDED_INSTRUCTION", "MXU_BUSY_2"):
+    bad = record(16)
+    bad["forward_step_counters"][key] += 5
+    assert bench._forward_group_delta(short, bad, 1, peak) is None
+  assert bench._forward_group_delta(short, dict(long, case="fwd_edge"), 1, peak) is None
 
 
 def test_marginal_issue_excludes_fixed_work_and_rejects_inconsistent_traces():
@@ -295,9 +354,40 @@ def test_isa_counts_only_addressed_bundles_and_resolves_mxu_assignments():
     bench._isa_counts(["0x01: vmatmul.bf16 %v0"])
 
 
+def test_isa_counts_spills_and_pop_sources_per_instruction():
+  counts = bench._isa_counts([
+      "0x01: sst [smem:[#allocation1_spill]] ;; vld [vmem:[#ordinary]]",
+      "0x02: vst [vmem:[#allocation2_spill]] ;; vld [vmem:[#allocation2_spill]]",
+      "0x03: vpop.f32.mrb[3].mxu1 ;; vpop.erf /* vpop.erf */",
+      "0x04: vpop.xlane.xlu0 ;; vpop.trf.xlu1 ;; vbcast.lane ;; vmatprep.mubr",
+  ])
+  assert counts == dict(
+      bundles=4, vmatmul_per_mxu=[0, 0], vld=2, vst=1, vld_spill=1, vst_spill=1,
+      vpop=4, vpop_mrb=1, vpop_erf=1, vpop_xlane=1, vpop_trf=1,
+      vbcast=1, vmatprep=1,
+  )
+
+
 def test_explicit_mxu_variant_requires_opt_in(monkeypatch, capsys):
   monkeypatch.setattr(sys, "argv", ["bench", "--variants", "compact_q4_pair"])
   with pytest.raises(SystemExit) as error:
     bench.main()
   assert error.value.code == 2
   assert "require --enable-explicit-mxu" in capsys.readouterr().err
+
+
+def test_summarize_forward_bundles(tmp_path, monkeypatch, capsys):
+  dump = tmp_path / "splash_mha_fwd_segmented-71-final_bundles.txt"
+  dump.write_text(
+      "0x001: vcmp.f32 %v1; vsel %v0; vmax.xlane.8x128.f32 %v2\n"
+      "0x002: vmul %v4; vsub.f32 %v5; vexp2.f32 %v6 /* vexp2 */\n"
+      "0x003: vmatmul.f32.mxu1 %v1; vmatmul.bf16.mxu0 %v0\n"
+  )
+  (tmp_path / "splash_mha_fwd-70-schedule-analysis-final_bundles.txt").touch()
+  monkeypatch.setattr(sys, "argv", ["bench", "--summarize-isa", str(tmp_path)])
+  bench.main()
+  result = json.loads(capsys.readouterr().out.removeprefix("ISA "))
+  assert result["path"] == str(dump)
+  assert result["vmatmul_per_mxu"] == [1, 1]
+  for op in ("vcmp", "vsel", "vmul", "vsub", "vmax", "vexp2"):
+    assert result[op] == 1

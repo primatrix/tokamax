@@ -69,7 +69,10 @@ _PROBES = {
 
 
 _PROGRAM_PROBES = ("two_rows", "split_rows", "split_late", "split_holes")
-_FWD_PROBES = ("fwd_full", "fwd_partial", "fwd_holes2")
+_FWD_PROBES = (
+    "fwd_full", "fwd_partial", "fwd_edge", "fwd_holes2",
+    "fwd_full8", "fwd_partial8", "fwd_edge8",
+)
 
 
 def _segments(case, config, q, kv):
@@ -94,15 +97,21 @@ def _segments(case, config, q, kv):
       ks[:2, [0, 1, 4, 5]] = 1
     return sk.SegmentIds(jnp.asarray(qs), jnp.asarray(ks.ravel().repeat(bc)))
   if case in _FWD_PROBES:
-    # Fix the number of active subtiles, varying mask work or KV programs.
+    # Compare 8 vs 16 live subtiles in one wide DMA, or vary mask work.
     bk, bc = config.block_kv, config.block_kv_compute
-    if bk != 8 * bc or kv % bk or kv < 8 * bk or bc < 2:
-      raise ValueError("Forward probes need >=8 KV blocks of 8 subtiles each")
+    if bk not in (8 * bc, 16 * bc) or kv % bk or kv < 64 * bc or bc < 2:
+      raise ValueError("Forward probes need >=64 subtiles in 8- or 16-part blocks")
+    # Keep the IDs identical when two eight-subtile windows share a DMA.
+    bk = 8 * bc
     ids = np.full((kv // bk, 8, bc), -1, dtype=np.int32)
     width = 2 if case == "fwd_holes2" else 8
-    ids[:16 // width, :width] = 1
-    if case == "fwd_partial":
-      ids[:2, :, 0] = -1
+    count = 8 if case.endswith("8") else 16
+    active = ids[:count // width, :width]
+    active[:] = 1
+    if case.startswith("fwd_partial"):
+      active[:, :, 0] = -1
+    elif case.startswith("fwd_edge"):
+      active[:, 0, 0] = -1
     return sk.SegmentIds(jnp.ones(q, jnp.int32), jnp.asarray(ids.ravel()))
   if case not in _PROBES:
     qs, ks = splash_segments.make_segment_ids(1, q, kv, case)
@@ -200,7 +209,7 @@ def tile_work(config, seg, lse):
   return work
 
 
-def forward_tile_work(config, seg):
+def forward_tile_work(config, seg, *, dim=72):
   """Count actual forward subtile states for shared IDs and a full mask."""
   bq, bk, bc = config.block_q, config.block_kv, config.block_kv_compute
   if bk // bc > 16:
@@ -213,12 +222,39 @@ def forward_tile_work(config, seg):
       bkv=bk,
       bkv_compute=bc,
   )
-  shifts = 2 * np.arange(bk // bc)
+  width = bk // bc
+  aligned = (
+      config.fwd_align_subtiles and config.fwd_pack_rowsum
+      and config.max_logit_const is None and dim < sk.NUM_LANES
+      and config.k_layout == config.v_layout == sk.QKVLayout.SEQ_MINOR
+      and width in (8, 16) and seg.kv.size // bc <= 4096
+  )
+  if aligned:
+    _, states = sk._align_subtile_windows(states, width)
+  shifts = 2 * np.arange(width)
   states = (np.asarray(states)[..., None] >> shifts) & 3
-  return dict(
+  live = np.any(states != 0, axis=-1)
+  work = dict(
       forward_tiles_per_head=int(np.count_nonzero(states)),
       forward_full_tiles_per_head=int(np.count_nonzero(states == 2)),
+      forward_live_windows_per_head=int(live.sum()),
+      forward_empty_rows_per_head=int((~np.any(live, axis=1)).sum()),
   )
+  if aligned and config.fwd_coalesce_subtiles:
+    # Each nonempty half follows the same dense or 4/2/1 sparse path.
+    groups = {1: 0, 2: 0, 4: 0, 8: 0}
+    for window in states[live].reshape(-1, 8):
+      i = 0
+      while i < 8:
+        if not window[i]:
+          i += 1
+          continue
+        size = next(n for n in (8, 4, 2, 1)
+                    if i + n <= 8 and window[i:i + n].all())
+        groups[size] += 1
+        i += size
+    work["forward_groups_per_head"] = groups
+  return work
 
 
 def _isa_counts(lines):
@@ -226,13 +262,22 @@ def _isa_counts(lines):
   ops = collections.Counter()
   units = [0, 0]
   bundles = 0
-  opcode = re.compile(r"(?<![\w%])(vmatmul|vmatpush\d*|vpop|vxpose|vld|vst)\b")
+  opcode = re.compile(
+      r"(?<![\w%])(vmatmul|vmatpush\d*|vpop|vxpose|vld|vst|vmax|vsub|vexp2|"
+      r"vmul|vadd|vcmp|vsel|vrcp|vlog2|vmatprep|vbcast)\b"
+  )
   for line in lines:
     if not re.match(r"\s*0x[\da-f]+\s*:", line, re.IGNORECASE):
       continue
     bundles += 1
     line = re.sub(r"/\*.*?\*/", "", line.lower())
     ops.update(opcode.findall(line))
+    # A bundle may interleave SMEM, ordinary VMEM and spilled operands.
+    # Only count a spill on the load/store that addresses its allocation.
+    for op in re.findall(r"\b(vld|vst)\b[^;]*?vmem:[^;]*?_spill\b", line):
+      ops[f"{op}_spill"] += 1
+    for source in re.findall(r"\bvpop\.(?:f32\.)?(mrb|erf|xlane|trf|permute)\b", line):
+      ops[f"vpop_{source}"] += 1
     for unit in re.findall(r"\bvmatmul\.[^;\s]*?\.mxu([01])\b", line):
       units[int(unit)] += 1
   if sum(units) != ops["vmatmul"]:
@@ -389,6 +434,48 @@ def _issue_budget(empty, record, *, forward, peak):
     if prefix + key in record:
       result["assigned_" + key] = record[prefix + key] * assigned / floor
   return result
+
+
+def _forward_group_delta(eight, sixteen, heads, peak):
+  """Isolate one extra group of eight compute subtiles per wide DMA."""
+  if (
+      eight["case"] != sixteen["case"] + "8"
+      or sixteen["case"] not in ("fwd_full", "fwd_edge", "fwd_partial")
+      or any(r.get("forward_tile") != "1024x8192x512" for r in (eight, sixteen))
+  ):
+    return None
+  windows = eight.get("forward_live_windows_per_head", 0)
+  if not windows or any(
+      r.get("forward_live_windows_per_head") != windows
+      or r.get("forward_tiles_per_head") != n * windows
+      or "forward_kernel_ms" not in r
+      or "forward_estimated_mxu_ms" not in r
+      for r, n in ((eight, 8), (sixteen, 16))
+  ):
+    return None
+  lo, hi = (r.get("forward_step_counters", {}) for r in (eight, sixteen))
+  for key in ("DMA_SIMPLE_INSTRUCTION", "DMA_STRIDED_INSTRUCTION"):
+    if key not in lo or lo[key] != hi.get(key):
+      return None
+  ms = sixteen["forward_kernel_ms"] - eight["forward_kernel_ms"]
+  floor = sixteen["forward_estimated_mxu_ms"] - eight["forward_estimated_mxu_ms"]
+  # _issue_budget checks the dynamic matrix mix and both busy counters.
+  budget = _issue_budget(
+      dict(eight, forward_estimated_mxu_ms=0),
+      dict(sixteen, forward_estimated_mxu_ms=floor), forward=True, peak=peak,
+  )
+  if ms <= 0 or not budget:
+    return None
+  groups = windows * heads
+  return dict(
+      cases=[eight["case"], sixteen["case"]], extra_groups=groups,
+      delta_kernel_ms=ms, delta_mxu_ms=floor, marginal_mxu_pct=100 * floor / ms,
+      cycles_per_group=budget["balanced_cycles"] / groups,
+      per_group={
+          k: (hi[k] - lo[k]) / groups
+          for k in ("VECTOR_ISSUE", "SCALAR_ISSUE", "MXU_BUSY_1", "MXU_BUSY_2")
+      },
+  )
 
 
 def _four_tile_delta(four, eight, heads):
@@ -559,7 +646,7 @@ def main():
   )
   parser.add_argument(
       "--summarize-isa", type=Path, metavar="DIR",
-      help="Summarize existing backward final bundles and exit without timing.",
+      help="Summarize existing forward and DKV final bundles and exit without timing.",
   )
   parser.add_argument("--q", type=int, default=32768)
   parser.add_argument("--kv", type=int, default=1048576)
@@ -586,8 +673,22 @@ def main():
       "use the default scheduler instead of LP.",
   )
   parser.add_argument(
+      "--fwd-align-subtiles", action="store_true",
+      help="Align full-mask KV windows with --fwd-pack-rowsum. Uses head-minor "
+      "Q and compact statistics. Add --fwd-pipeline to also carry state.",
+  )
+  parser.add_argument(
+      "--fwd-coalesce-subtiles", action="store_true",
+      help="Group adjacent live forward subtiles. Requires "
+      "--fwd-align-subtiles and changes sparse-window scheduling.",
+  )
+  parser.add_argument(
       "--enable-explicit-mxu", action="store_true",
       help="Use low-level backward MXU operations (default schedule: reuse).",
+  )
+  parser.add_argument(
+      "--fwd-vmem-mib", type=int,
+      help="Override the scoped forward VMEM limit in MiB for tile sweeps.",
   )
   parser.add_argument(
       "--bwd-vmem-mib", type=int,
@@ -620,9 +721,13 @@ def main():
   )
   args = parser.parse_args()
   if args.summarize_isa is not None:
-    paths = sorted(args.summarize_isa.rglob("*splash_mha_dkv*-final_bundles.txt"))
+    paths = sorted(
+        path for phase in ("fwd", "dkv")
+        for path in args.summarize_isa.rglob(f"*splash_mha_{phase}*-final_bundles.txt")
+        if "schedule-analysis" not in path.name
+    )
     if not paths:
-      parser.error("No Splash backward final bundles found")
+      parser.error("No Splash forward or DKV final bundles found")
     for path in paths:
       with path.open() as lines:
         print("ISA", json.dumps(dict(path=str(path), **_isa_counts(lines))))
@@ -632,12 +737,18 @@ def main():
       or args.q > args.kv
   ):
     parser.error("Use positive dimensions and repeats, with q <= kv")
+  if args.fwd_align_subtiles and not args.fwd_pack_rowsum:
+    parser.error("--fwd-align-subtiles requires --fwd-pack-rowsum")
+  if args.fwd_coalesce_subtiles and not args.fwd_align_subtiles:
+    parser.error("--fwd-coalesce-subtiles requires --fwd-align-subtiles")
   if not args.enable_explicit_mxu and any(
       "bwd_mxu" in _VARIANTS[v] for v in args.variants
   ):
     parser.error("Explicit MXU variants require --enable-explicit-mxu")
   if args.bwd_vmem_mib is not None and args.bwd_vmem_mib < 1:
     parser.error("--bwd-vmem-mib must be positive")
+  if args.fwd_vmem_mib is not None and args.fwd_vmem_mib < 1:
+    parser.error("--fwd-vmem-mib must be positive")
   cpu = jax.default_backend() == "cpu"
   if args.assume_clock_ghz is not None:
     if not np.isfinite(args.assume_clock_ghz) or args.assume_clock_ghz <= 0:
@@ -655,13 +766,17 @@ def main():
   print(jax.__version__, jax.devices()[0], info, flush=True)
   layout = sk.QKVLayout.SEQ_MINOR
   fq, fk, fc = map(int, args.forward_tile.split("x"))
+  compact_forward = args.fwd_pipeline or args.fwd_align_subtiles
   cfg = sk.SplashConfig(
+      fwd_vmem_limit_bytes=args.fwd_vmem_mib * 1024**2 if args.fwd_vmem_mib else None,
       fwd_pv_rowsum=args.fwd_pv_rowsum,
       fwd_carry=args.fwd_pipeline,
       fwd_pack_rowsum=args.fwd_pack_rowsum,
-      compact_stats_output=args.fwd_pipeline,
-      omit_unused_max_logits=args.fwd_pipeline,
-      fwd_q_layout=sk.QKVLayout.HEAD_DIM_MINOR if args.fwd_pipeline else None,
+      fwd_align_subtiles=args.fwd_align_subtiles,
+      fwd_coalesce_subtiles=args.fwd_coalesce_subtiles,
+      compact_stats_output=compact_forward,
+      omit_unused_max_logits=compact_forward,
+      fwd_q_layout=sk.QKVLayout.HEAD_DIM_MINOR if compact_forward else None,
       use_experimental_scheduler=args.fwd_pipeline and not args.fwd_pack_rowsum,
       block_q=min(fq, args.q),
       block_kv=min(fk, args.kv),
@@ -765,10 +880,16 @@ def main():
           record["fwd_pipeline"] = True
         if args.fwd_pack_rowsum:
           record["fwd_pack_rowsum"] = True
+        if args.fwd_align_subtiles:
+          record["fwd_align_subtiles"] = True
+        if args.fwd_coalesce_subtiles:
+          record["fwd_coalesce_subtiles"] = True
         if args.fwd_pv_rowsum:
           record["fwd_pv_rowsum"] = True
         if args.bwd_vmem_mib:
           record["bwd_vmem_mib"] = args.bwd_vmem_mib
+        if args.fwd_vmem_mib:
+          record["fwd_vmem_mib"] = args.fwd_vmem_mib
         try:
           out, lse = saved_inputs(q, k, v, seg)
           inputs = (q, k, v, seg, out, lse, do)
@@ -811,26 +932,32 @@ def main():
               and tile == args.tiles[0]
               and variant == args.variants[0]
           ):
-            check_full(
-                dataclasses.replace(
-                    cfg,
-                    block_q_dkv=cfg.block_q,
-                    block_kv_dkv=cfg.block_kv,
-                    block_kv_dkv_compute=cfg.block_kv_compute,
+            # Keep the reference unpruned and cap its KV tile independently
+            # of the optimized forward DMA window to fit its FP32 partials.
+            reference = dataclasses.replace(
+                cfg,
+                block_q_dkv=cfg.block_q,
+                block_kv_dkv=(
+                    4096 if cfg.block_kv == 8192 and cfg.block_kv_compute <= 4096
+                    else cfg.block_kv
                 ),
-                mask,
-                inputs,
-                backward(*inputs),
+                block_kv_dkv_compute=cfg.block_kv_compute,
             )
+            check_full(reference, mask, inputs, backward(*inputs))
           flops, traffic = workload(*seg, args.heads, args.dim)
           record.update(ms=elapsed, useful_flops=flops, min_bytes=traffic)
           if args.diagnostics:
-            record.update(forward_tile_work(cfg, seg))
+            record.update(forward_tile_work(cfg, seg, dim=args.dim))
             if (
                 info
                 and info.generation == 7
                 and args.dim == 72
-                and record["forward_tile"] in ("512x2048x512", "1024x4096x1024", "1024x4096x512")
+                and record["forward_tile"] in (
+                    "512x2048x512",
+                    "1024x4096x1024",
+                    "1024x4096x512",
+                    "1024x8192x512",
+                )
             ):
               # QK contracts D and PV produces D. Both occupy width 256.
               # F32-input PV issues half as many rows twice as frequently.
@@ -917,6 +1044,17 @@ def main():
                   prefix = "forward_" if forward else ""
                   record[prefix + "issue_budget"] = budget
           print("RESULT", json.dumps(record), flush=True)
+          if case in _FWD_PROBES and args.kernel_profile and info and info.generation == 7:
+            controls[case] = record
+            base_case = case.removesuffix("8")
+            if base_case in controls and base_case + "8" in controls:
+              delta = _forward_group_delta(
+                  controls[base_case + "8"], controls[base_case], args.heads,
+                  info.bf16_ops_per_second,
+              )
+              if delta is not None:
+                delta.update(tile=tile, variant=variant)
+                print("FORWARD_MARGINAL", json.dumps(delta), flush=True)
           if case in ("two_rows", "split_rows") and args.kernel_profile:
             controls[case] = record
             if "two_rows" in controls and "split_rows" in controls:
