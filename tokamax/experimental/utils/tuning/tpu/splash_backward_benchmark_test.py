@@ -48,6 +48,14 @@ def test_probe_geometry(case, tiles, rows):
   assert np.any(np.asarray(seg.kv).reshape(-1, 1024) > 0, axis=1).sum() == rows
 
 
+@pytest.mark.parametrize(
+    "q_steps,kv_steps,expected",
+    [(256, 4096, True), (257, 4096, False), (256, 4097, False)],
+)
+def test_can_pack_dkv_matches_int32_entry_limits(q_steps, kv_steps, expected):
+  assert bench.sk._can_pack_dkv(q_steps, kv_steps) is expected
+
+
 def test_profile_uses_device_kernel_and_normalizes_step_totals():
   events = [
     dict(name="process_name", pid=1, args={"name": "/device:TPU:0"}),
@@ -98,7 +106,8 @@ def test_forward_probe_work(case, programs, live, full):
 
 
 @pytest.mark.parametrize("case", bench._FWD_PROBES + ("empty",))
-def test_double_window_keeps_forward_groups_and_segment_ids(case):
+@pytest.mark.parametrize("width", [16, 32])
+def test_double_window_keeps_forward_groups_and_segment_ids(case, width):
   def workload(width):
     cfg = bench.sk.SplashConfig(
         block_q=128, block_kv=width * 128, block_kv_compute=128,
@@ -109,8 +118,8 @@ def test_double_window_keeps_forward_groups_and_segment_ids(case):
     ids = bench._segments(case, cfg, 128, 8192)
     return ids.kv, bench.forward_tile_work(cfg, ids)
 
-  ids, narrow = workload(8)
-  wide_ids, wide = workload(16)
+  ids, narrow = workload(width // 2)
+  wide_ids, wide = workload(width)
   np.testing.assert_array_equal(ids, wide_ids)
   assert wide["forward_live_windows_per_head"] == (
       narrow["forward_live_windows_per_head"] + 1

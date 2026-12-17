@@ -99,8 +99,8 @@ def _segments(case, config, q, kv):
   if case in _FWD_PROBES:
     # Compare 8 vs 16 live subtiles in one wide DMA, or vary mask work.
     bk, bc = config.block_kv, config.block_kv_compute
-    if bk not in (8 * bc, 16 * bc) or kv % bk or kv < 64 * bc or bc < 2:
-      raise ValueError("Forward probes need >=64 subtiles in 8- or 16-part blocks")
+    if bk not in (8 * bc, 16 * bc, 32 * bc) or kv % bk or kv < 64 * bc or bc < 2:
+      raise ValueError("Forward probes need >=64 subtiles in 8-, 16- or 32-part blocks")
     # Keep the IDs identical when two eight-subtile windows share a DMA.
     bk = 8 * bc
     ids = np.full((kv // bk, 8, bc), -1, dtype=np.int32)
@@ -212,27 +212,30 @@ def tile_work(config, seg, lse):
 def forward_tile_work(config, seg, *, dim=72):
   """Count actual forward subtile states for shared IDs and a full mask."""
   bq, bk, bc = config.block_q, config.block_kv, config.block_kv_compute
-  if bk // bc > 16:
-    return {}  # No packed forward subtile states in this configuration.
-  states = sk._segment_subtile_mask(
-      seg,
-      q_blocks=seg.q.size // bq,
-      kv_blocks=seg.kv.size // bk,
-      bq=bq,
-      bkv=bk,
-      bkv_compute=bc,
-  )
   width = bk // bc
   aligned = (
       config.fwd_align_subtiles and config.fwd_pack_rowsum
       and config.max_logit_const is None and dim < sk.NUM_LANES
       and config.k_layout == config.v_layout == sk.QKVLayout.SEQ_MINOR
-      and width in (8, 16) and seg.kv.size // bc <= 4096
+      and width in (8, 16, 32) and seg.kv.size // bc <= 4096
+  )
+  if width > 16 and not (aligned and width == 32):
+    return {}  # No packed forward subtile states in this configuration.
+  word_width = min(width, 16)
+  states = sk._segment_subtile_mask(
+      seg,
+      q_blocks=seg.q.size // bq,
+      kv_blocks=seg.kv.size // (word_width * bc),
+      bq=bq,
+      bkv=word_width * bc,
+      bkv_compute=bc,
   )
   if aligned:
     _, states = sk._align_subtile_windows(states, width)
-  shifts = 2 * np.arange(width)
-  states = (np.asarray(states)[..., None] >> shifts) & 3
+  shifts = 2 * np.arange(word_width)
+  states = ((np.asarray(states)[..., None] >> shifts) & 3).reshape(
+      seg.q.size // bq, seg.kv.size // bk, width
+  )
   live = np.any(states != 0, axis=-1)
   work = dict(
       forward_tiles_per_head=int(np.count_nonzero(states)),
@@ -441,7 +444,8 @@ def _forward_group_delta(eight, sixteen, heads, peak):
   if (
       eight["case"] != sixteen["case"] + "8"
       or sixteen["case"] not in ("fwd_full", "fwd_edge", "fwd_partial")
-      or any(r.get("forward_tile") != "1024x8192x512" for r in (eight, sixteen))
+      or eight.get("forward_tile") not in ("1024x8192x512", "1024x16384x512")
+      or eight["forward_tile"] != sixteen.get("forward_tile")
   ):
     return None
   windows = eight.get("forward_live_windows_per_head", 0)
@@ -938,7 +942,9 @@ def main():
                 cfg,
                 block_q_dkv=cfg.block_q,
                 block_kv_dkv=(
-                    4096 if cfg.block_kv == 8192 and cfg.block_kv_compute <= 4096
+                    4096
+                    if cfg.block_kv in (8192, 16384)
+                    and cfg.block_kv_compute <= 4096
                     else cfg.block_kv
                 ),
                 block_kv_dkv_compute=cfg.block_kv_compute,
@@ -952,11 +958,13 @@ def main():
                 info
                 and info.generation == 7
                 and args.dim == 72
+                and "forward_tiles_per_head" in record
                 and record["forward_tile"] in (
                     "512x2048x512",
                     "1024x4096x1024",
                     "1024x4096x512",
                     "1024x8192x512",
+                    "1024x16384x512",
                 )
             ):
               # QK contracts D and PV produces D. Both occupy width 256.

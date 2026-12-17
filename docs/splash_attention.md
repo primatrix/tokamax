@@ -1190,3 +1190,27 @@ LIBTPU_INIT_ARGS=--xla_tpu_dvfs_p_state=7 python -m \
   --cases empty mixed_256k fwd_full fwd_partial fwd_holes2 fwd_full8 fwd_partial8 \
   fwd_edge fwd_edge8 --check-full
 ```
+
+### Latest 32-subtile forward validation
+
+The latest P7 verification is `exp-5815iqwjcj`. It uses the current working
+code, `LIBTPU_INIT_ARGS=--xla_tpu_dvfs_p_state=7`, and forward tile
+`1024x16384x512`. The nine segment-ID cases and `--check-full` passed. For
+`mixed_256k`, the forward kernel is 2.2716 ms against an MXU instruction floor
+of 1.7589 ms, giving 77.43% floor efficiency. The 90% target is 1.9543 ms, so
+0.3173 ms remains to reach that target.
+
+| Forward mapping | Kernel ms | MXU floor ms | Floor efficiency | Live windows/head |
+| --- | ---: | ---: | ---: | ---: |
+| 16 subtile | 2.2858 | 1.7589 | 76.95% | 43 |
+| 32 subtile | 2.2716 | 1.7589 | 77.43% | 32 |
+
+The wider window saves 0.0142 ms, or 0.62%, while retaining the same MXU work.
+The remaining gap is issue and scheduling overhead. In the 32-subtile
+`mixed_256k` run, the dynamic forward deltas were 5.072M vector issues and
+5.260M scalar issues, compared with 4.305M cycles allowed by the 90% budget.
+The two MXUs were busy for 35.789M and 0.788M cycles respectively. The main
+limitation is therefore front-end issue and pairing around online softmax,
+MRB result reads, and VMEM traffic. `MRB_RESULT_WAIT` was 22.0K cycles,
+`MATMUL_PATH_RESERVED` was 83.2K, and `ERF_RESULT_WAIT` was only 1.2K, so
+waiting for the exponential unit is not the dominant issue.
