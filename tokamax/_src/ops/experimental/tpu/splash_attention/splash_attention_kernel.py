@@ -251,6 +251,16 @@ class SplashConfig:
   # compiler's MXU scheduling and is currently slower than the default path.
   bwd_mxu: str = "auto"
   enable_explicit_mxu: bool = False
+  # Keep online statistics and output live across consecutive KV subtiles.
+  fwd_carry: bool = False
+  # Override Q layout for the forward pass without changing dKV scheduling.
+  fwd_q_layout: QKVLayout | None = None
+  # For online BF16 PV with spare lanes, carry the denominator inside O.
+  fwd_pack_rowsum: bool = False
+  # Align full-mask KV windows with the first live compute subtile.
+  fwd_align_subtiles: bool = False
+  # Unroll short live runs and peel masked boundaries of aligned windows.
+  fwd_coalesce_subtiles: bool = False
 
   def __post_init__(self):
     if self.bwd_mxu != "auto" and self.bwd_mxu not in _MXU_ROWS:
@@ -444,6 +454,19 @@ def _apply_mask_and_soft_cap(
   return qk
 
 
+def _next_subtile_group(bits):
+  """Decode a nonempty 8-subtile word, preserving both bits of each state."""
+  t = (31 - lax.clz(bits & -bits)) >> 1
+  word = bits >> (2 * t)
+  # Fold 01 (partial) and 10 (full) onto bit 0 of each two-bit field.
+  live = word | (word >> 1)
+  four = (live & 0x55) == 0x55
+  two = ~four & ((live & 0x5) == 0x5)
+  # Clear both bits of every consumed state, leaving holes intact.
+  consumed = jnp.where(four, 0xFF, jnp.where(two, 0xF, 0x3))
+  return t, four, two, (word & 0x3F) == 0x2A, bits & ~(consumed << (2 * t))
+
+
 def flash_attention_kernel(
     # Prefetched inputs
     active_rows_ref,
@@ -483,6 +506,8 @@ def flash_attention_kernel(
     fuse_reciprocal: bool,  # config.fuse_reciprocal or not save_residuals
     config: SplashConfig,
     native_layout: bool = False,
+    pack_rowsum: bool = False,
+    align_subtiles: bool = False,
 ):
   del mask_next_ref, active_rows_ref
   float32 = jnp.float32
@@ -498,8 +523,23 @@ def flash_attention_kernel(
   grid_idx = pl.program_id(1)
   h = pl.program_id(0)
 
+  groups_per_window = bkv // (8 * bkv_compute) if align_subtiles else 1
   should_run = True
-  if block_mask_ref is not None:
+  if align_subtiles:
+    entry = active_cols_ref[grid_idx]
+    j = entry & 0xFFF
+    should_initialize = (entry & (1 << 12)) != 0
+    should_write = (entry & (1 << 13)) != 0
+    states = (
+        subtile_mask_ref[grid_idx] if groups_per_window > 1 else (entry >> 16) & 0xFFFF
+    )
+    if groups_per_window == 4:
+      upper = block_mask_ref[grid_idx]
+      should_run = (states | upper) != 0
+    else:
+      should_run = states != 0
+    should_not_mask = True  # Only FullMask can shift its window.
+  elif block_mask_ref is not None:
     kind = _block_mask_value(block_mask_ref, grid_idx, h, pl.num_programs(0))
     should_not_mask = kind != 1
     should_run = kind != 0
@@ -519,6 +559,15 @@ def flash_attention_kernel(
   if config.use_base2_exp and max_logit_estimate is not None:
     max_logit_estimate *= LOG2E
 
+  # A segment often starts inside the first subtile and spans the next
+  # seven (01 followed by seven 10 states, low bits first). Seed O with
+  # the first PV result instead of clearing and reading back two buffers.
+  # Restrict the extra unrolled body to the wide grouped path.
+  seed_first_group = groups_per_window > 1 and config.fwd_coalesce_subtiles
+  if seed_first_group:
+    seed = should_initialize & ((states & 0xFFFF) == 0xAAA9)
+    should_initialize &= ~seed
+
   @pl.when(should_initialize)
   def init():
     o_scratch_ref[...] = jnp.zeros_like(o_scratch_ref)
@@ -531,7 +580,8 @@ def flash_attention_kernel(
 
     if sinks_ref is None and max_logit_estimate is None:
       m_scratch_ref[...] = jnp.full_like(m_scratch_ref, mask_value)
-      l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
+      if not pack_rowsum:
+        l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
     elif sinks_ref is None and max_logit_estimate is not None:
       m_scratch_ref[...] = jnp.full_like(m_scratch_ref, max_logit_estimate)
       l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
@@ -592,7 +642,7 @@ def flash_attention_kernel(
 
   def body(
       kv_compute_index,
-      _,
+      carry,
       has_partial_mask=False,
       apply_segment_mask: bool = True,
   ):
@@ -600,9 +650,13 @@ def flash_attention_kernel(
       kvmajor_body(kv_compute_index, has_partial_mask, apply_segment_mask)
       return
     slice_k = pl.ds(kv_compute_index * bkv_compute, bkv_compute)
-    m_prev, l_prev = m_scratch_ref[...], l_scratch_ref[...]
+    if carry is None:
+      m_prev = m_scratch_ref[...]
+      l_prev = None if pack_rowsum else l_scratch_ref[...]
+    else:
+      m_prev, l_prev, o_prev = carry
     assert m_prev.shape == (bq, NUM_LANES)
-    assert l_prev.shape == (bq, NUM_LANES)
+    assert pack_rowsum or l_prev.shape == (bq, NUM_LANES)
 
     q = q_ref[...] if config.q_layout == HEAD_DIM_MINOR else q_ref[...].T
     if config.use_base2_exp and config.softmax_scale is None:
@@ -638,7 +692,10 @@ def flash_attention_kernel(
         kv_segment_ids_ref if use_seg_mask else None,
         attn_logits_soft_cap=attn_logits_soft_cap,
         k_slice=slice_k,
-        k_offset=j * bkv + kv_compute_index * bkv_compute,
+        k_offset=(
+            j * (bkv_compute if align_subtiles else bkv)
+            + kv_compute_index * bkv_compute
+        ),
         bq=bq,
         mask_function=mask_function,
         has_partial_mask=has_partial_mask,
@@ -647,7 +704,14 @@ def flash_attention_kernel(
     qk = apply_mask_and_soft_cap()
 
     if max_logit_estimate is None:
-      m_curr = qk.max(axis=-1)[:, None]  # pytype: disable=attribute-error
+      if groups_per_window == 4 and bkv_compute == 4 * NUM_LANES:
+        # Fold four lane groups into one before the cross-lane reduction.
+        split = 2 * NUM_LANES
+        half = jnp.maximum(qk[:, :split], qk[:, split:])
+        quarter = jnp.maximum(half[:, :NUM_LANES], half[:, NUM_LANES:])
+        m_curr = quarter.max(axis=-1, keepdims=True)
+      else:
+        m_curr = qk.max(axis=-1)[:, None]  # pytype: disable=attribute-error
       assert m_curr.shape == (bq, 1)
       m_next = jnp.maximum(m_prev, m_curr)
       assert m_next.shape == (bq, NUM_LANES)
@@ -674,6 +738,25 @@ def flash_attention_kernel(
         and v_ref.dtype == jnp.bfloat16
         and head_dim_v <= NUM_LANES
     )
+    if pack_rowsum:
+      # The extra columns of P @ [V | 1] obey the same online recurrence
+      # as O. Keep them in the accumulator until the last KV program.
+      v = jnp.pad(
+          v_ref[:, slice_k], ((0, NUM_LANES - head_dim_v), (0, 0)),
+          constant_values=1,
+      )
+      pv = lax.dot_general(
+          s_curr, v, NT_DIM_NUMBERS, preferred_element_type=jnp.float32
+      )
+      if carry is not None and o_prev is None:
+        # The packed denominator starts at zero along with the numerator.
+        return m_next, None, pv
+      alpha = exp(m_prev - m_next)
+      if carry is not None:
+        return m_next, l_prev, alpha * o_prev + pv
+      m_scratch_ref[...] = m_next
+      o_scratch_ref[...] = alpha * o_scratch_ref[...] + pv
+      return
     if pv_rowsum:
       # Use the upper half of the same 256-wide dot for P @ 1. Its 128
       # identical columns already match the replicated online denominator.
@@ -690,7 +773,8 @@ def flash_attention_kernel(
     if max_logit_estimate is None:
       alpha = exp(m_prev - m_next)
       l_next = l_curr + alpha * l_prev
-      m_scratch_ref[...], l_scratch_ref[...] = m_next, l_next
+      if carry is None:
+        m_scratch_ref[...], l_scratch_ref[...] = m_next, l_next
     else:
       alpha = None
       l_scratch_ref[...] = l_curr + l_prev
@@ -704,6 +788,8 @@ def flash_attention_kernel(
     if max_logit_estimate is None:
       alpha_o = jnp.tile(alpha, (1, head_dim_v_repeats))
       alpha_o = alpha_o[..., : o_scratch_ref.shape[-1]]
+      if carry is not None:
+        return m_next, l_next, alpha_o * o_prev + o_curr
       o_scratch_ref[...] = alpha_o * o_scratch_ref[...] + o_curr
     else:
       o_scratch_ref[...] = o_scratch_ref[...] + o_curr
@@ -713,9 +799,11 @@ def flash_attention_kernel(
       k_ref.shape[0 if config.k_layout == HEAD_DIM_MINOR else 1] // bkv_compute
   )
 
-  def run_subtiles(has_partial_mask: bool):
-    if subtile_mask_ref is not None:
-      packed_mask = subtile_mask_ref[grid_idx].astype(jnp.int32)
+  if groups_per_window > 1:
+    num_iters = 8
+
+  def run_window(has_partial_mask, start=0, packed_mask=None):
+    if packed_mask is not None:
 
       def subtile_step(t, _):
         st = (packed_mask >> (2 * t)) & 3
@@ -723,7 +811,7 @@ def flash_attention_kernel(
         @pl.when(st == 2)
         def _():
           body(
-              t,
+              start + t,
               None,
               has_partial_mask=has_partial_mask,
               apply_segment_mask=False,
@@ -732,7 +820,7 @@ def flash_attention_kernel(
         @pl.when(st == 1)
         def _():
           body(
-              t,
+              start + t,
               None,
               has_partial_mask=has_partial_mask,
               apply_segment_mask=True,
@@ -754,39 +842,93 @@ def flash_attention_kernel(
             jnp.logical_or(is_all_full, is_all_active_partial)
         )
 
-        @pl.when(is_all_full)
-        def _():
-          lax.fori_loop(
+        coalesce = align_subtiles and config.fwd_coalesce_subtiles
+
+        def run_group(first, masked):
+          # The aligned path packs L into O. Keep the original QK/PV and
+          # online recurrence for each subtile, in ascending KV order.
+          state = None
+          if config.fwd_carry:
+            state = m_scratch_ref[...], None, o_scratch_ref[...]
+          for offset, apply_mask in enumerate(masked):
+            state = body(
+                start + first + offset, state, has_partial_mask, apply_mask
+            )
+          if state is not None:
+            m_scratch_ref[...], o_scratch_ref[...] = state[0], state[2]
+
+        if coalesce:
+          # A segment may start or end inside the first or last subtile.
+          # Only skip comparisons if all six interior states are full.
+          edges = is_all_active_partial & ((packed_mask & 0x3FFC) == 0x2AA8)
+          is_all_active_partial &= ~edges
+
+          @pl.when(edges)
+          def _():
+            run_group(0, (True,) + (False,) * 6 + (True,))
+
+        def run_dense(apply_segment_mask):
+          # A fully active program has no intervening writes from the sparse
+          # loop. Expose its recurrence to the scheduler without reordering KV.
+          state = None
+          if config.fwd_carry and max_logit_estimate is None and not native_layout:
+            state = (
+                m_scratch_ref[...],
+                None if pack_rowsum else l_scratch_ref[...],
+                o_scratch_ref[...],
+            )
+
+          def advance(t, carry):
+            return body(start + t, carry, has_partial_mask, apply_segment_mask)
+
+          state = lax.fori_loop(
               0,
               num_iters,
-              partial(
-                  body,
-                  has_partial_mask=has_partial_mask,
-                  apply_segment_mask=False,
-              ),
-              None,
+              advance,
+              state,
               unroll=config.fwd_kv_unroll,
           )
+          if state is not None:
+            m_scratch_ref[...] = state[0]
+            if not pack_rowsum:
+              l_scratch_ref[...] = state[1]
+            o_scratch_ref[...] = state[2]
+
+        @pl.when(is_all_full)
+        def _():
+          run_dense(False)
 
         @pl.when(is_all_active_partial)
         def _():
-          lax.fori_loop(
-              0,
-              num_iters,
-              partial(
-                  body,
-                  has_partial_mask=has_partial_mask,
-                  apply_segment_mask=True,
-              ),
-              None,
-              unroll=config.fwd_kv_unroll,
-          )
+          run_dense(True)
 
         @pl.when(has_empty)
         def _():
-          # Each live state (01 partial, 10 full) has exactly one set bit.
-          # Consume in KV order. The high bit can be set for 16 subtiles.
           def step(bits):
+            if coalesce:
+              t, four, two, first_three_full, remaining = _next_subtile_group(bits)
+              # The fourth subtile can be a partial boundary. Mixed runs
+              # retain exact ID checks across the entire group.
+              @pl.when(four & first_three_full)
+              def _():
+                run_group(t, (False, False, False, True))
+
+              @pl.when(four & ~first_three_full)
+              def _():
+                run_group(t, (True,) * 4)
+
+              @pl.when(two)
+              def _():
+                run_group(t, (True, True))
+
+              @pl.when(~(four | two))
+              def _():
+                subtile_step(t, None)
+
+              return remaining
+
+            # Each live state (01 partial, 10 full) has exactly one set bit.
+            # Consume in KV order. The high bit can be set for 16 subtiles.
             lowest = bits & -bits
             t = (31 - lax.clz(lowest)) >> 1
             subtile_step(t, None)
@@ -801,6 +943,51 @@ def flash_attention_kernel(
           None,
           unroll=config.fwd_kv_unroll,
       )
+
+  if seed_first_group:
+    @pl.when(seed)
+    def _():
+      state = (jnp.full_like(m_scratch_ref, mask_value), None, None)
+      for t in range(8):
+        state = body(t, state, apply_segment_mask=(t == 0))
+      m_scratch_ref[...], o_scratch_ref[...] = state[0], state[2]
+
+    # Keep the second half, including the sign bit of its last state.
+    states = jnp.where(seed, states & -65536, states)
+
+  def run_subtiles(has_partial_mask: bool):
+    if groups_per_window > 1:
+      # Reuse one eight-subtile body for every group in this DMA.
+      # Keep the outer loop rolled to avoid duplicating the entire ISA.
+      def run_eight(i, _):
+        if groups_per_window == 4:
+          bits = jnp.where(i < 2, states, upper)
+          word = (bits >> (16 * (i & 1))) & 0xFFFF
+        else:
+          word = (states >> (16 * i)) & 0xFFFF
+
+        @pl.when(word != 0)
+        def _():
+          run_window(has_partial_mask, 8 * i, word)
+
+      if groups_per_window == 4:
+        # Each word holds two groups. Trim only the empty suffix, keeping
+        # holes and the sign bit of the last subtile in each word intact.
+        group_count = jnp.where(
+            upper != 0,
+            jnp.where((upper >> 16) != 0, 4, 3),
+            jnp.where((states >> 16) != 0, 2, 1),
+        )
+      else:
+        group_count = groups_per_window
+      lax.fori_loop(0, group_count, run_eight, None, unroll=False)
+    elif align_subtiles:
+      run_window(has_partial_mask, packed_mask=states)
+    elif subtile_mask_ref is not None:
+      word = subtile_mask_ref[grid_idx].astype(jnp.int32)
+      run_window(has_partial_mask, packed_mask=word)
+    else:
+      run_window(has_partial_mask)
 
   @pl.when(jnp.logical_and(should_not_mask, should_run))
   def _():
@@ -832,15 +1019,20 @@ def flash_attention_kernel(
       if max_logits_ref is not None:
         max_logits_ref[...] = m_native.astype(max_logits_ref.dtype)
       return
-    l = l_scratch_ref[...]
+    if pack_rowsum:
+      l = jnp.broadcast_to(
+          o_scratch_ref[:, head_dim_v:head_dim_v + 1], (bq, NUM_LANES)
+      )
+    else:
+      l = l_scratch_ref[...]
     m = m_scratch_ref[...]
     if fuse_reciprocal:  # allows fusing reciprocal out of the kernel
       denominator = jnp.where(l == 0, 1.0, l)
       l_inv = jnp.tile(1.0 / denominator, (1, head_dim_v_repeats))
       l_inv = l_inv[..., : o_scratch_ref.shape[-1]]
-      o_ref[...] = (o_scratch_ref[...] * l_inv).astype(o_ref.dtype)
+      o_ref[...] = (o_scratch_ref[...] * l_inv)[:, :head_dim_v].astype(o_ref.dtype)
     else:
-      o_ref[...] = o_scratch_ref[...].astype(o_ref.dtype)
+      o_ref[...] = o_scratch_ref[:, :head_dim_v].astype(o_ref.dtype)
     if logsumexp_ref is not None:
       assert logsumexp_ref.shape == (
           (NUM_SUBLANES, bq) if config.compact_stats_output else (bq, NUM_LANES)
@@ -1059,6 +1251,44 @@ def _segment_subtile_mask(
   return packed
 
 
+def _align_subtile_windows(
+    words: jax.Array, width: int = 8
+) -> tuple[jax.Array, jax.Array]:
+  """Shift each row to its first live subtile, keeping KV order.
+
+  Each 32-subtile DMA has two adjacent int32 words. Starts are per DMA,
+  while shifted states retain the input's word shape.
+  """
+  words_per_window = 2 if width == 32 else 1
+  word_width = width // words_per_window
+  num_windows = words.shape[1] // words_per_window
+  first = jnp.argmax(words != 0, axis=1, keepdims=True)
+  word = jnp.take_along_axis(words, first, axis=1)
+  # Each live state has one set bit. Only shift rows with empty outer
+  # windows, so neither the dropped prefix nor the wrapped suffix is live.
+  interior = (
+      (words[:, :words_per_window] == 0).all(axis=1, keepdims=True)
+      & (words[:, -words_per_window:] == 0).all(axis=1, keepdims=True)
+      & (word != 0)
+  )
+  shift = jnp.where(interior, (31 - lax.clz(word & -word)) >> 1, 0)
+  cols = jnp.arange(num_windows, dtype=jnp.int32) * width
+  if words_per_window == 2:
+    # Move a whole word before shifting the remaining 0..15 states.
+    odd = interior & ((first & 1) != 0)
+    words = jnp.where(odd, jnp.roll(words, -1, axis=1), words)
+    cols = cols + jnp.where(odd, word_width, 0)
+  # The last shifted window is empty. Clamp even its unused DMA address.
+  starts = jnp.minimum(cols + shift, (num_windows - 1) * width)
+  next_words = jnp.roll(words, -1, axis=1)
+  # A full final subtile can set bit 31. Zero-fill the vacated bits and
+  # avoid shifting by 32 when the original window is already aligned.
+  right = lax.shift_right_logical(words, 2 * shift)
+  left = next_words << ((2 * (word_width - shift)) & 31)
+  states = right | jnp.where(shift == 0, 0, left)
+  return starts, states if word_width == 16 else states & 0xFFFF
+
+
 def _refine_mask_info_with_segments(
     mask_info: MaskInfo,
     segment_ids: base.SegmentIds,
@@ -1069,6 +1299,7 @@ def _refine_mask_info_with_segments(
     bkv: int,
     bkv_compute: int | None = None,
     keep_empty_rows: bool = False,
+    align_subtiles: bool = False,
 ) -> tuple[
     MaskInfo,
     jax.Array | np.ndarray | None,
@@ -1076,10 +1307,11 @@ def _refine_mask_info_with_segments(
     jax.Array | None,
 ]:
   """Prunes `mask_info` tiles whose q and kv `segment_ids` are disjoint."""
+  split_words = align_subtiles and bkv_compute is not None and bkv == 32 * bkv_compute
   use_subtile_mask = (
       bkv_compute is not None
       and bkv % bkv_compute == 0
-      and (bkv // bkv_compute) <= 16
+      and (bkv // bkv_compute <= 16 or split_words)
   )
   num_rows, num_cols = q_blocks, kv_blocks
   if mask_info.active_rows is None:
@@ -1096,15 +1328,29 @@ def _refine_mask_info_with_segments(
       # A memory tile whose subtiles are all skipped performs no updates.
       # Derive its activity from the same union over vmap lanes. This avoids
       # a second pass over the IDs for coarse ranges and 256-bit bitmaps.
-      subtile_mask = _segment_subtile_mask(
+      words_per_window = 2 if split_words else 1
+      states = _segment_subtile_mask(
           segment_ids,
           q_blocks=q_blocks,
-          kv_blocks=kv_blocks,
+          kv_blocks=kv_blocks * words_per_window,
           bq=bq,
-          bkv=bkv,
+          bkv=bkv // words_per_window,
           bkv_compute=bkv_compute,
-      ).reshape(m_size)
-      seg_any = subtile_mask != 0
+      )
+      if align_subtiles:
+        width = bkv // bkv_compute
+        assert width in (8, 16, 32) and num_cols * width <= 4096
+        starts, states = _align_subtile_windows(states, width)
+        cols_c = starts.ravel()
+      if split_words:
+        subtile_mask = states[:, ::2].ravel()
+        # FullMask frees the block-kind slot. Sort the upper word alongside
+        # the lower word so both follow the same stable grid compaction.
+        block_mask = states[:, 1::2].ravel()
+        seg_any = (subtile_mask | block_mask) != 0
+      else:
+        subtile_mask = states.ravel()
+        seg_any = subtile_mask != 0
     else:
       subtile_mask = None
       seg_any = _segment_block_overlap(
@@ -1249,6 +1495,8 @@ def _splash_attention_forward(
     max_logit_value: jax.Array | None = None,
     save_max_logits: bool = True,
 ) -> base.SplashCustomReturnType:
+  if config.fwd_q_layout is not None:
+    config = dataclasses.replace(config, q_layout=config.fwd_q_layout)
   native_layout = (
       _use_native_layout(
           config, q, k, v, segment_ids, mask_info, mask_function, is_mqa=is_mqa
@@ -1260,6 +1508,17 @@ def _splash_attention_forward(
     config = dataclasses.replace(config, compact_stats_output=True)
   num_q_heads, q_seq_len, head_dim_qk = q.shape
   head_dim_v = v.shape[-1]
+  # Sinks initialize L independently of O. Keep their original path, as
+  # well as fixed-shift attention and heads without a spare output lane.
+  pack_rowsum = (
+      config.fwd_pack_rowsum
+      and config.max_logit_const is None
+      and max_logit_value is None
+      and sinks is None
+      and config.v_layout == QKVLayout.SEQ_MINOR
+      and v.dtype == jnp.bfloat16
+      and head_dim_v < NUM_LANES
+  )
   bq, bkv = config.block_q, config.block_kv
   bkv_compute = config.block_kv_compute
   fuse_reciprocal = config.fuse_reciprocal or not save_residuals
@@ -1270,6 +1529,22 @@ def _splash_attention_forward(
       segment_ids is not None
       and segment_ids.q.ndim == 1
       and (mask_info.block_mask is None or mask_info.block_mask.ndim == 1)
+  )
+  # Static masks address the original physical windows. Leave them and
+  # nonstandard layouts on their existing paths. The packed start is 12 bits.
+  align_subtiles = (
+      config.fwd_align_subtiles
+      and can_refine
+      and mask_info.active_rows is None
+      and mask_info.block_mask is None
+      and mask_info.partial_mask_blocks is None
+      and mask_function is None
+      and pack_rowsum
+      and not is_mqa
+      and k.shape[0] == num_q_heads
+      and config.k_layout == QKVLayout.SEQ_MINOR
+      and bkv in (8 * bkv_compute, 16 * bkv_compute, 32 * bkv_compute)
+      and kv_seq_len // bkv_compute <= 4096
   )
   if can_refine:
     mask_info, bounds_start, bounds_end, subtile_mask = (
@@ -1282,11 +1557,29 @@ def _splash_attention_forward(
             bkv=bkv,
             bkv_compute=bkv_compute,
             keep_empty_rows=sinks is not None or save_residuals,
+            align_subtiles=align_subtiles,
         )
     )
   else:
     bounds_start, bounds_end = mask_info_lib.find_bounds(mask_info.active_rows)
     subtile_mask = None
+
+  if align_subtiles:
+    # Start in compute units [0:12], row boundaries [12:14]. Only the
+    # eight-subtile states fit in [16:32]. Wider DMAs use 1 or 2 words.
+    entry = (
+        to_i32(mask_info.active_cols)
+        | (to_i32(bounds_start) << 12)
+        | (to_i32(bounds_end) << 13)
+    )
+    if bkv == 8 * bkv_compute:
+      entry |= subtile_mask << 16
+      subtile_mask = None
+    mask_info = mask_info._replace(
+        active_cols=entry,
+        block_mask=mask_info.block_mask if bkv == 32 * bkv_compute else None,
+    )
+    bounds_start = bounds_end = None
 
   if is_mqa:
     expected_kv_rank = 2
@@ -1381,6 +1674,8 @@ def _splash_attention_forward(
       if dynamic_grid:
         i = to_i32(rows_ref[grid_idx])
         j = to_i32(cols_ref[grid_idx])
+        if align_subtiles:
+          j = (j & 0xFFF) * bkv_compute
       else:
         i = grid_idx // kv_steps
         j = grid_idx % kv_steps
@@ -1409,6 +1704,10 @@ def _splash_attention_forward(
   q_segment_ids_index_map = unravel(lambda h, i, j: (i, 0))
   kv_segment_ids_index_map = unravel(lambda h, i, j: (0, j))
 
+  def kv_window(size):
+    # Both tiled dimensions must use element indexing for shifted DMA.
+    return pl.Element(size) if align_subtiles else size
+
   # Convert the logical shape from head-minor to sequence-minor.
   in_specs = [
       pl.BlockSpec(
@@ -1416,14 +1715,19 @@ def _splash_attention_forward(
       ),
       pl.BlockSpec(
           from_head_minor(
-              (bkv, head_dim_qk) if is_mqa else (None, bkv, head_dim_qk),
+              (bkv, head_dim_qk)
+              if is_mqa
+              else (None, kv_window(bkv), kv_window(head_dim_qk)),
               k_layout,
           ),
           k_index_map,
       ),
       pl.BlockSpec(
           from_head_minor(
-              (bkv, head_dim_v) if is_mqa else (None, bkv, head_dim_v), v_layout
+              (bkv, head_dim_v)
+              if is_mqa
+              else (None, kv_window(bkv), kv_window(head_dim_v)),
+              v_layout
           ),
           v_index_map,
       ),
@@ -1441,7 +1745,9 @@ def _splash_attention_forward(
   elif segment_ids is not None:
     in_specs += [
         pl.BlockSpec((bq, NUM_LANES), q_segment_ids_index_map),
-        pl.BlockSpec((NUM_SUBLANES, bkv), kv_segment_ids_index_map),
+        pl.BlockSpec(
+            (kv_window(NUM_SUBLANES), kv_window(bkv)), kv_segment_ids_index_map
+        ),
     ]
     q_segment_ids = jax.lax.broadcast_in_dim(
         segment_ids.q, (q_seq_len, NUM_LANES), (0,)
@@ -1633,6 +1939,8 @@ def _splash_attention_forward(
             config=config,
             mask_function=mask_function,
             native_layout=native_layout,
+            pack_rowsum=pack_rowsum,
+            align_subtiles=align_subtiles,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=7,
@@ -1651,11 +1959,11 @@ def _splash_attention_forward(
                     if native_layout
                     else (bq, NUM_LANES),
                     jnp.float32,
-                ),  # l_scratch
+                ) if not pack_rowsum else None,  # l_scratch
                 pltpu.VMEM(
                     (head_dim_v, bq)
                     if native_layout
-                    else (bq, head_dim_v),
+                    else (bq, NUM_LANES if pack_rowsum else head_dim_v),
                     jnp.float32,
                 ),  # o_scratch
             ],
@@ -2517,7 +2825,13 @@ def _flash_attention_dkv_kernel(
 
 
 def _can_pack_dkv(nq, nk):
-  # KV uses 12 bits and Q uses 8. Two more bits hold the dQ slot.
+  # A compact dKV grid entry is one int32:
+  #   bits [0:12]   KV block index (up to 4096 blocks)
+  #   bits [12:14]  dQ slot within the retained-row rotation
+  #   bits [14:22]  Q block index (up to 256 blocks)
+  #   bits [22:24]  initialize/write flags for this KV row
+  #   bits [24:32]  eight skip flags (grouped live bits use a separate word)
+  # Counts are inclusive at the limit because indices start at zero.
   return nk <= 4096 and nq <= 256
 
 
