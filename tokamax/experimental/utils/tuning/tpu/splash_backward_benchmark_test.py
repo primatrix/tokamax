@@ -304,6 +304,16 @@ def test_issue_budget_checks_instruction_mix_and_is_independent_of_clock(forward
   }
   budget = bench._issue_budget(empty, record, forward=forward, peak=peak)
   assert budget["balanced_cycles"] == floor
+  assert "nominal_kernel_cycles" not in budget
+  assert budget["single_busy_equivalent_loss_cycles"] == busy - floor
+  record[prefix + "kernel_ms"] = 0.004
+  budget = bench._issue_budget(empty, record, forward=forward, peak=peak)
+  assert budget["nominal_kernel_cycles"] == pytest.approx(8000)
+  assert budget["estimated_both_idle_cycles"] == pytest.approx(8000 - busy)
+  assert budget["gap_to_90_cycles"] == pytest.approx(8000 - floor / 0.9)
+  short = {**record, prefix + "kernel_ms": 0.0005}
+  mismatch = bench._issue_budget(empty, short, forward=forward, peak=peak)
+  assert "estimated_both_idle_cycles" not in mismatch
   assert budget["assigned_cycles"] == assigned
   assert budget["cycles_per_mxu"] == ([1024, 1024] if forward else [4608, 4224])
   assert budget["assigned_remaining_after_issue_cycles"] == pytest.approx(
@@ -352,8 +362,8 @@ def test_isa_counts_only_addressed_bundles_and_resolves_mxu_assignments():
   counts = bench._isa_counts([
       "header vpop vld",
       "  0xabc: vmatmul.mubr.bf16.mrb[0].mxu1 %v0; vmatmul.bf16.mxu0 %v1",
-      "0x010: vmatpush1.xpose %v0; vpop.8x128 %v2 /* vmatmul.mxu1 */",
-      "0x040: vld %v3; vst %v4; vxpose %v5",
+      "0x010 PF: vmatpush1.xpose %v0; vpop.8x128 %v2 /* vmatmul.mxu1 */",
+      "0x040 LB: vld %v3; vst %v4; vxpose %v5",
   ])
   assert counts == dict(
       bundles=3, vmatmul=2, vmatmul_per_mxu=[1, 1], vmatpush1=1, vpop=1,

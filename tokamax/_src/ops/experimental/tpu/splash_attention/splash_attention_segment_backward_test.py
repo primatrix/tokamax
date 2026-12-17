@@ -201,6 +201,33 @@ def test_grouped_forward_mixed_runs(carry, width):
     np.testing.assert_array_equal(actual, expected)
 
 
+def test_forward_wide_folded_max_and_short_tail():
+  shape = (384, 32768)
+  (q, k, v, _), _ = _inputs(*shape, 72, 72)
+  # Seed a partial followed by 15 full subtiles. Resume at bit 31 of
+  # the upper word across a DMA boundary. The second row has holes and
+  # an empty suffix, and the third row has no matching KV tokens.
+  kv = jnp.full(shape[1], -1, jnp.int32)
+  kv = kv.at[1:8192].set(0).at[31 * 512:34 * 512 - 7].set(0)
+  kv = kv.at[8192:9000].set(1).at[22000:24576].set(1)
+  ids = sk.SegmentIds(jnp.arange(shape[0], dtype=jnp.int32) // 128, kv)
+
+  def run(block_kv):
+    cfg = _config(
+        72, max_logit_const=None, block_kv=block_kv, block_kv_compute=512,
+        fwd_pack_rowsum=True, fwd_align_subtiles=True, fwd_coalesce_subtiles=True,
+        fwd_q_layout=sk.QKVLayout.HEAD_DIM_MINOR, compact_stats_output=True,
+    )
+    kernel = sk.make_splash_mha_single_device(
+        sk.mask_lib.FullMask(shape), config=cfg, save_residuals=True
+    )
+    out, stats = kernel(q, k, v, ids)
+    return out, stats["logsumexp"], stats["max_logits"]
+
+  for actual, expected in zip(run(16384), run(8192)):
+    np.testing.assert_array_equal(actual, expected)
+
+
 def test_forward_only_high_word_and_empty_row():
   shape = (256, 8192)
   (q, k, v, _), _ = _inputs(*shape, 72, 72)
