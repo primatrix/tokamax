@@ -269,8 +269,10 @@ def _isa_counts(lines):
       r"(?<![\w%])(vmatmul|vmatpush\d*|vpop|vxpose|vld|vst|vmax|vsub|vexp2|"
       r"vmul|vadd|vcmp|vsel|vrcp|vlog2|vmatprep|vbcast)\b"
   )
+  # PF and LB labels can occur on branch bundles as well as ordinary ops.
+  address = re.compile(r"\s*0x[\da-f]+(?:\s+(?:PF|LB))?\s*:", re.IGNORECASE)
   for line in lines:
-    if not re.match(r"\s*0x[\da-f]+\s*:", line, re.IGNORECASE):
+    if not address.match(line):
       continue
     bundles += 1
     line = re.sub(r"/\*.*?\*/", "", line.lower())
@@ -421,6 +423,7 @@ def _issue_budget(empty, record, *, forward, peak):
   issue = max(delta["VECTOR_ISSUE"], delta["SCALAR_ISSUE"])
   result = dict(
       cycles_per_mxu=cycles,
+      single_busy_equivalent_loss_cycles=single / 2,
       assigned_remaining_after_issue_cycles=assigned / 0.9 - issue,
       remaining_after_issue_cycles=budget - issue,
       balanced_cycles=floor,
@@ -433,6 +436,17 @@ def _issue_budget(empty, record, *, forward, peak):
       extra_vector_issue=delta["VECTOR_ISSUE"],
       extra_scalar_issue=delta["SCALAR_ISSUE"],
   )
+  # The step counter delta and kernel median have different scopes. Use
+  # the peak-derived nominal clock only, never the host-inclusive BUSY_0.
+  ms = record.get(prefix + "kernel_ms")
+  if ms is not None and np.isfinite(ms) and ms > 0:
+    nominal = ms * peak / (524_288 * 1e3)
+    result.update(
+        nominal_kernel_cycles=nominal,
+        gap_to_90_cycles=max(0.0, nominal - budget),
+    )
+    if nominal >= busy:
+      result["estimated_both_idle_cycles"] = nominal - busy
   for key in ("mxu_issue_pct", "clock_adjusted_issue_pct"):
     if prefix + key in record:
       result["assigned_" + key] = record[prefix + key] * assigned / floor
@@ -466,7 +480,8 @@ def _forward_group_delta(eight, sixteen, heads, peak):
   # _issue_budget checks the dynamic matrix mix and both busy counters.
   budget = _issue_budget(
       dict(eight, forward_estimated_mxu_ms=0),
-      dict(sixteen, forward_estimated_mxu_ms=floor), forward=True, peak=peak,
+      dict(sixteen, forward_estimated_mxu_ms=floor, forward_kernel_ms=ms),
+      forward=True, peak=peak,
   )
   if ms <= 0 or not budget:
     return None
