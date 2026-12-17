@@ -2812,10 +2812,9 @@ def _can_pack_dkv(nq, nk):
   #   bits [0:12]   KV block index (up to 4096 blocks)
   #   bits [12:14]  dQ slot within the retained-row rotation
   #   bits [14:22]  Q block index (up to 256 blocks)
-  #   bits [22:24]  first/last-row initialization flags
-  #   bits [24:32]  eight subtile skip flags
-  # Keep this guard in terms of block counts because q_steps/nk are already
-  # derived from sequence lengths and their corresponding block sizes.
+  #   bits [22:24]  initialize/write flags for this KV row
+  #   bits [24:32]  eight skip flags (grouped live bits use a separate word)
+  # Counts are inclusive at the limit because indices start at zero.
   return nk <= 4096 and nq <= 256
 
 
