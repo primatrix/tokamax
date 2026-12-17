@@ -99,7 +99,7 @@ def test_next_subtile_group_all_nonempty_words():
   np.testing.assert_array_equal(remaining, np.sum(tail << (2 * offsets), axis=1))
 
 
-@pytest.mark.parametrize("width", [8, 16])
+@pytest.mark.parametrize("width", [8, 16, 32])
 def test_align_subtile_windows_preserves_states(width):
   # Exercise every shift across word boundaries, including bit 31, both
   # physical edges where shifting is unsafe, and a completely empty row.
@@ -110,14 +110,18 @@ def test_align_subtile_windows_preserves_states(width):
     states[offset, 2 * width:3 * width] = [2, 1, 2, 0, 1, 0, 2, 2] * (width // 8)
   states[width, [3, width + 3]] = 2
   states[width + 1, [width + 5, -1]] = 1
-  shifts = 2 * np.arange(width, dtype=np.int32)
-  words = np.bitwise_or.reduce(states.reshape(-1, 4, width) << shifts, axis=-1)
+  word_width = min(width, 16)
+  shifts = 2 * np.arange(word_width, dtype=np.int32)
+  words = np.bitwise_or.reduce(
+      states.reshape(len(states), -1, word_width) << shifts, axis=-1
+  )
   starts, shifted = sk._align_subtile_windows(jnp.asarray(words), width)
   starts = np.asarray(starts)
   np.testing.assert_array_equal(starts[:width, 1], width + np.arange(width))
   np.testing.assert_array_equal(starts[width:, 1], width)
   assert np.all((starts >= 0) & (starts + width <= states.shape[1]))
   values = (np.asarray(shifted)[..., None] >> shifts) & 3
+  values = values.reshape(len(states), 4, width)
   indices = starts[..., None] + np.arange(width)
   for row, moved, positions in zip(states, values, indices):
     np.testing.assert_array_equal(positions[moved != 0], np.flatnonzero(row))
@@ -163,7 +167,7 @@ def test_aligned_forward_and_fallbacks(mode):
 
 
 @pytest.mark.parametrize("carry", [False, True])
-@pytest.mark.parametrize("width", [8, 16])
+@pytest.mark.parametrize("width", [8, 16, 32])
 def test_grouped_forward_mixed_runs(carry, width):
   shape = (128, 4096)
   (q, k, v, _), _ = _inputs(*shape, 72, 72)
@@ -194,6 +198,31 @@ def test_grouped_forward_mixed_runs(carry, width):
     return out, stats["logsumexp"], stats["max_logits"]
 
   for actual, expected in zip(run(True), run(False)):
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_forward_only_high_word_and_empty_row():
+  shape = (256, 8192)
+  (q, k, v, _), _ = _inputs(*shape, 72, 72)
+  # The first DMA only has bit 31 of the upper word set. The second DMA
+  # continues the same Q row from its lower word. Q row 1 is empty.
+  ids = sk.SegmentIds(
+      jnp.arange(256, dtype=jnp.int32) // 128,
+      jnp.full(8192, -1, jnp.int32).at[31 * 128:34 * 128 - 7].set(0),
+  )
+
+  def run(width):
+    cfg = _config(
+        72, max_logit_const=None, block_kv=width * 128, fwd_pack_rowsum=True,
+        fwd_align_subtiles=True, fwd_coalesce_subtiles=True,
+    )
+    kernel = sk.make_splash_mha_single_device(
+        sk.mask_lib.FullMask(shape), config=cfg, save_residuals=True
+    )
+    out, stats = kernel(q, k, v, ids)
+    return out, stats["logsumexp"], stats["max_logits"]
+
+  for actual, expected in zip(run(32), run(16)):
     np.testing.assert_array_equal(actual, expected)
 
 

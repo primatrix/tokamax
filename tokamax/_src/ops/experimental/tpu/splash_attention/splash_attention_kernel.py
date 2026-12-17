@@ -523,7 +523,7 @@ def flash_attention_kernel(
   grid_idx = pl.program_id(1)
   h = pl.program_id(0)
 
-  two_windows = align_subtiles and bkv == 16 * bkv_compute
+  groups_per_window = bkv // (8 * bkv_compute) if align_subtiles else 1
   should_run = True
   if align_subtiles:
     entry = active_cols_ref[grid_idx]
@@ -531,9 +531,13 @@ def flash_attention_kernel(
     should_initialize = (entry & (1 << 12)) != 0
     should_write = (entry & (1 << 13)) != 0
     states = (
-        subtile_mask_ref[grid_idx] if two_windows else (entry >> 16) & 0xFFFF
+        subtile_mask_ref[grid_idx] if groups_per_window > 1 else (entry >> 16) & 0xFFFF
     )
-    should_run = states != 0
+    if groups_per_window == 4:
+      upper = block_mask_ref[grid_idx]
+      should_run = (states | upper) != 0
+    else:
+      should_run = states != 0
     should_not_mask = True  # Only FullMask can shift its window.
   elif block_mask_ref is not None:
     kind = _block_mask_value(block_mask_ref, grid_idx, h, pl.num_programs(0))
@@ -559,7 +563,7 @@ def flash_attention_kernel(
   # seven (01 followed by seven 10 states, low bits first). Seed O with
   # the first PV result instead of clearing and reading back two buffers.
   # Restrict the extra unrolled body to the wide grouped path.
-  seed_first_group = two_windows and config.fwd_coalesce_subtiles
+  seed_first_group = groups_per_window > 1 and config.fwd_coalesce_subtiles
   if seed_first_group:
     seed = should_initialize & ((states & 0xFFFF) == 0xAAA9)
     should_initialize &= ~seed
@@ -788,7 +792,7 @@ def flash_attention_kernel(
       k_ref.shape[0 if config.k_layout == HEAD_DIM_MINOR else 1] // bkv_compute
   )
 
-  if two_windows:
+  if groups_per_window > 1:
     num_iters = 8
 
   def run_window(has_partial_mask, start=0, packed_mask=None):
@@ -945,17 +949,21 @@ def flash_attention_kernel(
     states = jnp.where(seed, states & -65536, states)
 
   def run_subtiles(has_partial_mask: bool):
-    if two_windows:
-      # Reuse one eight-subtile body for both halves of a single DMA.
+    if groups_per_window > 1:
+      # Reuse one eight-subtile body for every group in this DMA.
       # Keep the outer loop rolled to avoid duplicating the entire ISA.
-      def run_half(i, _):
-        word = (states >> (16 * i)) & 0xFFFF
+      def run_eight(i, _):
+        if groups_per_window == 4:
+          bits = jnp.where(i < 2, states, upper)
+          word = (bits >> (16 * (i & 1))) & 0xFFFF
+        else:
+          word = (states >> (16 * i)) & 0xFFFF
 
         @pl.when(word != 0)
         def _():
           run_window(has_partial_mask, 8 * i, word)
 
-      lax.fori_loop(0, 2, run_half, None, unroll=False)
+      lax.fori_loop(0, groups_per_window, run_eight, None, unroll=False)
     elif align_subtiles:
       run_window(has_partial_mask, packed_mask=states)
     elif subtile_mask_ref is not None:
@@ -1229,23 +1237,39 @@ def _segment_subtile_mask(
 def _align_subtile_windows(
     words: jax.Array, width: int = 8
 ) -> tuple[jax.Array, jax.Array]:
-  """Repartition a full grid of 8- or 16-subtile windows without reordering KV."""
+  """Shift each row to its first live subtile, keeping KV order.
+
+  Each 32-subtile DMA has two adjacent int32 words. Starts are per DMA,
+  while shifted states retain the input's word shape.
+  """
+  words_per_window = 2 if width == 32 else 1
+  word_width = width // words_per_window
+  num_windows = words.shape[1] // words_per_window
   first = jnp.argmax(words != 0, axis=1, keepdims=True)
   word = jnp.take_along_axis(words, first, axis=1)
   # Each live state has one set bit. Only shift rows with empty outer
   # windows, so neither the dropped prefix nor the wrapped suffix is live.
-  interior = (words[:, :1] == 0) & (words[:, -1:] == 0) & (word != 0)
+  interior = (
+      (words[:, :words_per_window] == 0).all(axis=1, keepdims=True)
+      & (words[:, -words_per_window:] == 0).all(axis=1, keepdims=True)
+      & (word != 0)
+  )
   shift = jnp.where(interior, (31 - lax.clz(word & -word)) >> 1, 0)
-  cols = jnp.arange(words.shape[1], dtype=jnp.int32) * width
+  cols = jnp.arange(num_windows, dtype=jnp.int32) * width
+  if words_per_window == 2:
+    # Move a whole word before shifting the remaining 0..15 states.
+    odd = interior & ((first & 1) != 0)
+    words = jnp.where(odd, jnp.roll(words, -1, axis=1), words)
+    cols = cols + jnp.where(odd, word_width, 0)
   # The last shifted window is empty. Clamp even its unused DMA address.
-  starts = jnp.minimum(cols + shift, (words.shape[1] - 1) * width)
+  starts = jnp.minimum(cols + shift, (num_windows - 1) * width)
   next_words = jnp.roll(words, -1, axis=1)
   # A full final subtile can set bit 31. Zero-fill the vacated bits and
   # avoid shifting by 32 when the original window is already aligned.
   right = lax.shift_right_logical(words, 2 * shift)
-  left = next_words << ((2 * (width - shift)) & 31)
+  left = next_words << ((2 * (word_width - shift)) & 31)
   states = right | jnp.where(shift == 0, 0, left)
-  return starts, states if width == 16 else states & 0xFFFF
+  return starts, states if word_width == 16 else states & 0xFFFF
 
 
 def _refine_mask_info_with_segments(
@@ -1266,10 +1290,11 @@ def _refine_mask_info_with_segments(
     jax.Array | None,
 ]:
   """Prunes `mask_info` tiles whose q and kv `segment_ids` are disjoint."""
+  split_words = align_subtiles and bkv_compute is not None and bkv == 32 * bkv_compute
   use_subtile_mask = (
       bkv_compute is not None
       and bkv % bkv_compute == 0
-      and (bkv // bkv_compute) <= 16
+      and (bkv // bkv_compute <= 16 or split_words)
   )
   num_rows, num_cols = q_blocks, kv_blocks
   if mask_info.active_rows is None:
@@ -1286,22 +1311,29 @@ def _refine_mask_info_with_segments(
       # A memory tile whose subtiles are all skipped performs no updates.
       # Derive its activity from the same union over vmap lanes. This avoids
       # a second pass over the IDs for coarse ranges and 256-bit bitmaps.
-      subtile_mask = _segment_subtile_mask(
+      words_per_window = 2 if split_words else 1
+      states = _segment_subtile_mask(
           segment_ids,
           q_blocks=q_blocks,
-          kv_blocks=kv_blocks,
+          kv_blocks=kv_blocks * words_per_window,
           bq=bq,
-          bkv=bkv,
+          bkv=bkv // words_per_window,
           bkv_compute=bkv_compute,
-      ).reshape(m_size)
+      )
       if align_subtiles:
         width = bkv // bkv_compute
-        assert width in (8, 16) and num_cols * width <= 4096
-        starts, states = _align_subtile_windows(
-            subtile_mask.reshape(num_rows, num_cols), width
-        )
-        cols_c, subtile_mask = starts.ravel(), states.ravel()
-      seg_any = subtile_mask != 0
+        assert width in (8, 16, 32) and num_cols * width <= 4096
+        starts, states = _align_subtile_windows(states, width)
+        cols_c = starts.ravel()
+      if split_words:
+        subtile_mask = states[:, ::2].ravel()
+        # FullMask frees the block-kind slot. Sort the upper word alongside
+        # the lower word so both follow the same stable grid compaction.
+        block_mask = states[:, 1::2].ravel()
+        seg_any = (subtile_mask | block_mask) != 0
+      else:
+        subtile_mask = states.ravel()
+        seg_any = subtile_mask != 0
     else:
       subtile_mask = None
       seg_any = _segment_block_overlap(
@@ -1494,7 +1526,7 @@ def _splash_attention_forward(
       and not is_mqa
       and k.shape[0] == num_q_heads
       and config.k_layout == QKVLayout.SEQ_MINOR
-      and bkv in (8 * bkv_compute, 16 * bkv_compute)
+      and bkv in (8 * bkv_compute, 16 * bkv_compute, 32 * bkv_compute)
       and kv_seq_len // bkv_compute <= 4096
   )
   if can_refine:
@@ -1517,7 +1549,7 @@ def _splash_attention_forward(
 
   if align_subtiles:
     # Start in compute units [0:12], row boundaries [12:14]. Only the
-    # eight-subtile states fit in [16:32]. Keep a separate word for 16.
+    # eight-subtile states fit in [16:32]. Wider DMAs use 1 or 2 words.
     entry = (
         to_i32(mask_info.active_cols)
         | (to_i32(bounds_start) << 12)
@@ -1526,7 +1558,10 @@ def _splash_attention_forward(
     if bkv == 8 * bkv_compute:
       entry |= subtile_mask << 16
       subtile_mask = None
-    mask_info = mask_info._replace(active_cols=entry, block_mask=None)
+    mask_info = mask_info._replace(
+        active_cols=entry,
+        block_mask=mask_info.block_mask if bkv == 32 * bkv_compute else None,
+    )
     bounds_start = bounds_end = None
 
   if is_mqa:
@@ -2773,7 +2808,14 @@ def _flash_attention_dkv_kernel(
 
 
 def _can_pack_dkv(nq, nk):
-  # KV uses 12 bits and Q uses 8. Two more bits hold the dQ slot.
+  # A compact dKV grid entry is one int32:
+  #   bits [0:12]   KV block index (up to 4096 blocks)
+  #   bits [12:14]  dQ slot within the retained-row rotation
+  #   bits [14:22]  Q block index (up to 256 blocks)
+  #   bits [22:24]  first/last-row initialization flags
+  #   bits [24:32]  eight subtile skip flags
+  # Keep this guard in terms of block counts because q_steps/nk are already
+  # derived from sequence lengths and their corresponding block sizes.
   return nk <= 4096 and nq <= 256
 
 
