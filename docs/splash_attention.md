@@ -13,7 +13,7 @@ variants; compare only rows with the same mapping and clock convention.
 The following configuration was tested with Q `[8, 32768, 72]` and K/V
 `[8, 1048576, 72]` in BF16 on one logical v7x device. It keeps the public
 `kernel(q, k, v, segment_ids)` interface and the online softmax forward path.
-The six new backward options and `fwd_pv_rowsum` default to `False`.
+The scheduling options, including `fwd_pv_rowsum`, default to `False`.
 
 ```python
 from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_kernel as sk
@@ -61,6 +61,12 @@ kernel = sk.make_splash_mha_single_device(
   backward path. `fwd_pv_rowsum` uses spare PV columns for the row sum.
   Both can change rounding; the latter also changes saved LSE. See the
   [coalescing measurements](#coalescing-active-kv-runs-and-using-spare-pv-columns).
+* `fwd_interleave_vpu` starts the independent `P @ V` product before the
+  forward row-sum and online-coefficient vector work. `bwd_interleave_vpu`
+  starts the independent `V @ dO` product before backward QK scaling, masking
+  and exponentiation. Both flags preserve the expression results and only
+  change equation order. They are opt-in because the benefit depends on the
+  TPU scheduler and tile shape.
 
 ### P7 summary for the current mapping
 

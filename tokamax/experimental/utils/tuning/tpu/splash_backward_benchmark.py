@@ -702,6 +702,14 @@ def main():
       "--fwd-align-subtiles and changes sparse-window scheduling.",
   )
   parser.add_argument(
+      "--fwd-interleave-vpu", action="store_true",
+      help="Issue the forward O=PV MXU product before independent VPU reductions.",
+  )
+  parser.add_argument(
+      "--bwd-interleave-vpu", action="store_true",
+      help="Issue the independent backward dP MXU product before QK VPU work.",
+  )
+  parser.add_argument(
       "--enable-explicit-mxu", action="store_true",
       help="Use low-level backward MXU operations (default schedule: reuse).",
   )
@@ -793,6 +801,8 @@ def main():
       fwd_pack_rowsum=args.fwd_pack_rowsum,
       fwd_align_subtiles=args.fwd_align_subtiles,
       fwd_coalesce_subtiles=args.fwd_coalesce_subtiles,
+      fwd_interleave_vpu=args.fwd_interleave_vpu,
+      bwd_interleave_vpu=args.bwd_interleave_vpu,
       compact_stats_output=compact_forward,
       omit_unused_max_logits=compact_forward,
       fwd_q_layout=sk.QKVLayout.HEAD_DIM_MINOR if compact_forward else None,
@@ -903,6 +913,10 @@ def main():
           record["fwd_align_subtiles"] = True
         if args.fwd_coalesce_subtiles:
           record["fwd_coalesce_subtiles"] = True
+        if args.fwd_interleave_vpu:
+          record["fwd_interleave_vpu"] = True
+        if args.bwd_interleave_vpu:
+          record["bwd_interleave_vpu"] = True
         if args.fwd_pv_rowsum:
           record["fwd_pv_rowsum"] = True
         if args.bwd_vmem_mib:

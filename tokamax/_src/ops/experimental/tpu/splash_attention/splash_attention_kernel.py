@@ -247,6 +247,11 @@ class SplashConfig:
   fwd_pv_rowsum: bool = False
   # Group Q transfers, but retain the original per-Q skip masks and dot shapes.
   bwd_q_group_size: int = 1
+  # Issue independent vector work while the neighbouring MXU product is in
+  # flight. These switches only change equation order and are opt-in because
+  # the best schedule depends on the target TPU and tile geometry.
+  fwd_interleave_vpu: bool = False
+  bwd_interleave_vpu: bool = False
   # v7x experiment. Keep the low-level path opt-in because it changes the
   # compiler's MXU scheduling and is currently slower than the default path.
   bwd_mxu: str = "auto"
@@ -769,6 +774,15 @@ def flash_attention_kernel(
       o_curr = pv[:, :head_dim_v]
       l_curr = pv[:, NUM_LANES:]
     else:
+      if config.fwd_interleave_vpu:
+        # O = P @ V is independent of the row sum and online coefficient.
+        # Start the MXU product first, then issue the VPU reductions while the
+        # product result is still pending. The expressions are mathematically
+        # unchanged, only their scheduling order differs.
+        if config.v_layout == HEAD_DIM_MINOR:
+          o_curr = lax.dot_general(s_curr, v_ref[slice_k, :], NN_DIM_NUMBERS)
+        else:
+          o_curr = lax.dot_general(s_curr, v_ref[:, slice_k], NT_DIM_NUMBERS)
       l_curr = lax.broadcast_in_dim(s_curr.sum(axis=-1), l_prev.shape, (0,))
     if max_logit_estimate is None:
       alpha = exp(m_prev - m_next)
@@ -779,7 +793,7 @@ def flash_attention_kernel(
       alpha = None
       l_scratch_ref[...] = l_curr + l_prev
 
-    if not pv_rowsum:
+    if not pv_rowsum and not config.fwd_interleave_vpu:
       if config.v_layout == HEAD_DIM_MINOR:
         o_curr = lax.dot_general(s_curr, v_ref[slice_k, :], NN_DIM_NUMBERS)
       else:
@@ -2574,6 +2588,11 @@ def _flash_attention_dkv_kernel(
         NT_DIM_NUMBERS if config.q_layout == HEAD_DIM_MINOR else NN_DIM_NUMBERS
     )
     qk_uncapped = dot(k, scaled_q, qk_dims)
+    if config.bwd_interleave_vpu:
+      # dP = V @ dO is independent of QK scaling, masking and exp. Start this
+      # MXU product before the following VPU work so the scheduler can place
+      # the vector path while the matrix result is in flight.
+      dp = dot(v, do, dp_dims)
     if packed_schedule and native_layout and config.bwd_fold_scale:
       q_ids = q_segment_ids_ref[:1, qs] if grouped else q_segment_ids_ref[:1, :]
       k_ids = kv_segment_ids_ref[:1, slice_k].T
@@ -2636,7 +2655,8 @@ def _flash_attention_dkv_kernel(
       dv_dims = NT_DIM_NUMBERS if native_layout else NN_DIM_NUMBERS
       update_dv(dot(p_bf16, do, dv_dims))
 
-    dp = dot(v, do, dp_dims)
+    if not config.bwd_interleave_vpu:
+      dp = dot(v, do, dp_dims)
     ds = (dp - di) * p
     if attn_logits_soft_cap is not None:
       normalized = qk_uncapped / attn_logits_soft_cap
