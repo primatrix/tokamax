@@ -68,6 +68,27 @@ kernel = sk.make_splash_mha_single_device(
   change equation order. They are opt-in because the benefit depends on the
   TPU scheduler and tile shape.
 
+### P7 VPU interleave trial
+
+The matched P7 trial `exp-wwr0k9svqs` used `mixed_256k`, forward tile
+`1024x16384x512`, backward tile `1024x4096x1024`, `compact_q4`, and seven
+timing repeats per configuration. The flags stayed disabled in the default
+path.
+
+| 配置 | Forward kernel | Fused kernel | VECTOR issue | MRB result wait | VMEM store queue full |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| baseline | 2.265907 ms | 4.836383 ms | 10.103M | 131.2K | 464 |
+| `fwd_interleave_vpu` | 2.265648 ms | 4.836354 ms | 10.103M | 131.2K | 464 |
+| `bwd_interleave_vpu` | 2.265421 ms | 5.377022 ms | 10.878M | 206.0K | 12,868 |
+| both flags | 2.265761 ms | 5.377552 ms | 10.878M | 206.0K | 12,868 |
+
+The forward flag is effectively covered by the existing packed `P @ [V|1]`
+path for this geometry. The backward flag balances the BF16 MXU instruction
+counts at `1.117M / 1.117M`, compared with `1.166M / 1.069M` in the baseline,
+but increases matrix push work, result waits and store-queue pressure. It is
+therefore retained as an opt-in experiment and should remain off for this P7
+mapping.
+
 ### P7 summary for the current mapping
 
 The following table records experiment `exp-cfmz1r6wni` with
