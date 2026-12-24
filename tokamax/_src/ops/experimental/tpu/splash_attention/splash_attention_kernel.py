@@ -29,6 +29,9 @@ from jax import lax
 from jax import tree_util
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+import jax.extend
+import jax.interpreters.batching
+import jax.interpreters.mlir
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.experimental.tpu.splash_attention import base
