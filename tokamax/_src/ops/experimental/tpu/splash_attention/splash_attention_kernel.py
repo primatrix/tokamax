@@ -47,6 +47,9 @@ NN_DIM_NUMBERS = (((1,), (0,)), ((), ()))  # standard matmul
 NT_DIM_NUMBERS = (((1,), (1,)), ((), ()))  # RHS transposed
 TN_DIM_NUMBERS = (((0,), (0,)), ((), ()))  # LHS transposed
 
+_MXU_ROWS = {
+    "dual256": 256, "dual": 512, "dual1024": 1024, "reuse": 1024, "pair": 1024,
+}
 LOG2E = math.log2(math.e)
 LOG2E_INV = 1 / LOG2E
 
@@ -57,6 +60,27 @@ def _not(x: jax.Array | bool) -> jax.Array | bool:
   if isinstance(x, jax.Array):
     return jnp.logical_not(x)
   return not x
+
+
+def _make_unvmap_primitive(
+    name: str, reduce_fn: Callable[..., jax.Array]
+) -> jax.extend.core.Primitive:
+  """Primitive that reduces `vmap` batch dims so `MaskInfo` stays unbatched."""
+  prim = jax.extend.core.Primitive(name)
+  prim.def_impl(lambda x: x)
+  prim.def_abstract_eval(lambda x: jax.core.ShapedArray(x.shape, x.dtype))
+  jax.interpreters.batching.primitive_batchers[prim] = lambda xs, bdims: (
+      prim.bind(xs[0] if bdims[0] is None else reduce_fn(xs[0], axis=bdims[0])),
+      None,
+  )
+  jax.interpreters.mlir.register_lowering(
+      prim, jax.interpreters.mlir.lower_fun(lambda x: x, multiple_results=False)
+  )
+  return prim
+
+
+_unvmap_any_p = _make_unvmap_primitive("splash_unvmap_any", jnp.any)
+_unvmap_all_p = _make_unvmap_primitive("splash_unvmap_all", jnp.all)
 
 
 class SegmentIds(NamedTuple):
@@ -205,6 +229,38 @@ class SplashConfig:
   softmax_scale: float | None = None
   # Keeping the forward KV loop rolled can reduce VMEM for large tiles.
   fwd_kv_unroll: bool = True
+  # Full-mask MHA with shared segment IDs. Uses three FP32 dQ slots.
+  bwd_segment_schedule: bool = False
+  # Drop idle KV rows from that schedule and alias zero-filled dK/dV.
+  bwd_compact_rows: bool = False
+  # Accumulate dK/dV as [KV, D] and transpose once at the final store.
+  bwd_defer_transpose: bool = False
+  # Group highly interleaved IDs before building the full-mask schedule.
+  bwd_sort_segments: bool = False
+  # Fuse empty-row masking on the packed native path. With scale_after_dot,
+  # scale dK and dQ only after FP32 accumulation, before the output casts.
+  bwd_fold_scale: bool = False
+  # Combine adjacent live KV subtiles in the packed native backward loop.
+  # Wider dots trade additional VMEM and different dQ rounding for fewer drains.
+  bwd_coalesce_subtiles: bool = False
+  # Use spare PV columns for the row sum. MXU input rounding affects LSE.
+  fwd_pv_rowsum: bool = False
+  # Group Q transfers, but retain the original per-Q skip masks and dot shapes.
+  bwd_q_group_size: int = 1
+  # v7x experiment. Keep the low-level path opt-in because it changes the
+  # compiler's MXU scheduling and is currently slower than the default path.
+  bwd_mxu: str = "auto"
+  enable_explicit_mxu: bool = False
+  # Keep online statistics and output live across consecutive KV subtiles.
+  fwd_carry: bool = False
+  # Override Q layout for the forward pass without changing dKV scheduling.
+  fwd_q_layout: QKVLayout | None = None
+  # For online BF16 PV with spare lanes, carry the denominator inside O.
+  fwd_pack_rowsum: bool = False
+  # Align full-mask KV windows with the first live compute subtile.
+  fwd_align_subtiles: bool = False
+  # Unroll short live runs and peel masked boundaries of aligned windows.
+  fwd_coalesce_subtiles: bool = False
   # Decouple softmax exp2 from online max(logits) using mean-centered K and a
   # per-head Cauchy-Schwarz upper bound, with runtime fallback to exact online
   # softmax when the bound exceeds cauchy_schwarz_max_bound.
@@ -212,6 +268,10 @@ class SplashConfig:
   cauchy_schwarz_max_bound: float = 75.0
 
   def __post_init__(self):
+    if self.bwd_mxu != "auto" and self.bwd_mxu not in _MXU_ROWS:
+      raise ValueError(f"Unknown backward MXU schedule: {self.bwd_mxu}")
+    if self.bwd_q_group_size not in (1, 2, 4):
+      raise ValueError("bwd_q_group_size must be 1, 2 or 4")
     if self.block_kv_compute is None:
       object.__setattr__(self, "block_kv_compute", self.block_kv)
     if self.block_kv_dkv_compute is None:
@@ -233,6 +293,13 @@ class SplashConfig:
       raise ValueError(
           "use_cauchy_schwarz_softmax cannot be combined with max_logit_const."
       )
+
+  @property
+  def explicit_mxu_mode(self) -> str | None:
+    """Select the backward schedule only when explicitly enabled."""
+    if not self.enable_explicit_mxu:
+      return None
+    return "reuse" if self.bwd_mxu == "auto" else self.bwd_mxu
 
   @property
   def has_backward_blocks(self) -> bool:
@@ -263,7 +330,17 @@ to_i32 = lambda x: x.astype(jnp.int32)
 
 
 def _use_native_layout(
-    config, q, k, v, segment_ids, mask_info, mask_function, *, is_mqa
+    config,
+    q,
+    k,
+    v,
+    segment_ids,
+    mask_info,
+    mask_function,
+    *,
+    is_mqa,
+    segmented_backward=False,
+    allow_cauchy_schwarz=False,
 ):
   """Select the sequence-minor layout without changing attention semantics.
 
@@ -278,7 +355,18 @@ def _use_native_layout(
       and q.dtype == k.dtype == v.dtype == jnp.bfloat16
       and config.q_layout == config.k_layout == config.v_layout
       == QKVLayout.SEQ_MINOR
-      and (config.max_logit_const is None or config.max_logit_const == 0.0)
+      and (
+          (
+              (config.max_logit_const == 0.0 or segmented_backward)
+              and config.combine_log2_scale
+              and config.softmax_scale is not None
+          )
+          or (
+              allow_cauchy_schwarz
+              and config.use_cauchy_schwarz_softmax
+              and config.max_logit_const is None
+          )
+      )
       and config.use_base2_exp
       and config.attn_logits_soft_cap is None
       and segment_ids is not None
@@ -390,6 +478,19 @@ def _apply_mask_and_soft_cap(
   return qk
 
 
+def _next_subtile_group(bits):
+  """Decode a nonempty 8-subtile word, preserving both bits of each state."""
+  t = (31 - lax.clz(bits & -bits)) >> 1
+  word = bits >> (2 * t)
+  # Fold 01 (partial) and 10 (full) onto bit 0 of each two-bit field.
+  live = word | (word >> 1)
+  four = (live & 0x55) == 0x55
+  two = ~four & ((live & 0x5) == 0x5)
+  # Clear both bits of every consumed state, leaving holes intact.
+  consumed = jnp.where(four, 0xFF, jnp.where(two, 0xF, 0x3))
+  return t, four, two, (word & 0x3F) == 0x2A, bits & ~(consumed << (2 * t))
+
+
 def flash_attention_kernel(
     # Prefetched inputs
     active_rows_ref,
@@ -398,6 +499,7 @@ def flash_attention_kernel(
     bounds_start_ref,
     bounds_end_ref,
     block_mask_ref,
+    subtile_mask_ref,
     # Inputs
     q_ref,
     k_ref,
@@ -431,7 +533,8 @@ def flash_attention_kernel(
     config: SplashConfig,
     native_layout: bool = False,
     in_kernel_cs: bool = False,
-    packed_subtile_mask: bool = False,
+    pack_rowsum: bool = False,
+    align_subtiles: bool = False,
 ):
   del mask_next_ref, active_rows_ref
   cs_bound_scratch_ref = extra_scratch_refs[0] if in_kernel_cs else None
@@ -448,8 +551,23 @@ def flash_attention_kernel(
   grid_idx = pl.program_id(1)
   h = pl.program_id(0)
 
+  groups_per_window = bkv // (8 * bkv_compute) if align_subtiles else 1
   should_run = True
-  if block_mask_ref is not None:
+  if align_subtiles:
+    entry = active_cols_ref[grid_idx]
+    j = entry & 0xFFF
+    should_initialize = (entry & (1 << 12)) != 0
+    should_write = (entry & (1 << 13)) != 0
+    states = (
+        subtile_mask_ref[grid_idx] if groups_per_window > 1 else (entry >> 16) & 0xFFFF
+    )
+    if groups_per_window == 4:
+      upper = block_mask_ref[grid_idx]
+      should_run = (states | upper) != 0
+    else:
+      should_run = states != 0
+    should_not_mask = True  # Only FullMask can shift its window.
+  elif block_mask_ref is not None:
     kind = _block_mask_value(block_mask_ref, grid_idx, h, pl.num_programs(0))
     should_not_mask = kind != 1
     should_run = kind != 0
@@ -481,6 +599,15 @@ def flash_attention_kernel(
   else:
     cs_bound = None
     use_cs = None
+
+  # A segment often starts inside the first subtile and spans the next
+  # seven (01 followed by seven 10 states, low bits first). Seed O with
+  # the first PV result instead of clearing and reading back two buffers.
+  # Restrict the extra unrolled body to the wide grouped path.
+  seed_first_group = groups_per_window > 1 and config.fwd_coalesce_subtiles
+  if seed_first_group:
+    seed = should_initialize & ((states & 0xFFFF) == 0xAAA9)
+    should_initialize &= ~seed
 
   @pl.when(should_initialize)
   def init():
@@ -559,7 +686,8 @@ def flash_attention_kernel(
       l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
     elif sinks_ref is None and max_logit_estimate is None:
       m_scratch_ref[...] = jnp.full_like(m_scratch_ref, mask_value)
-      l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
+      if not pack_rowsum:
+        l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
     elif sinks_ref is None and max_logit_estimate is not None:
       m_scratch_ref[...] = jnp.full_like(m_scratch_ref, max_logit_estimate)
       l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
@@ -584,7 +712,9 @@ def flash_attention_kernel(
         else value
     ).astype(ref.dtype)
 
-  if native_layout and not packed_subtile_mask:
+  if native_layout and not (
+      cs_bound_ref is not None and subtile_mask_ref is not None
+  ):
     resident_q = q_ref[...]
     if config.use_base2_exp and config.softmax_scale is None:
       resident_q = resident_q * LOG2E
@@ -602,6 +732,7 @@ def flash_attention_kernel(
   def kvmajor_body(
       kv_compute_index,
       has_partial_mask,
+      apply_segment_mask: bool = True,
       fixed_max_bound=None,
       q_native=None,
       use_m_scratch_bound: bool = False,
@@ -621,7 +752,9 @@ def flash_attention_kernel(
         logits *= jnp.float32(config.softmax_scale)
         if config.use_base2_exp:
           logits *= jnp.float32(LOG2E)
-    if not config.segment_mask_on_partial_only or has_partial_mask:
+    if apply_segment_mask and (
+        not config.segment_mask_on_partial_only or has_partial_mask
+    ):
       q_ids = (
           q_segment_ids_ref[:1, :]
           if q_segment_ids_ref.shape[0] <= NUM_SUBLANES
@@ -644,7 +777,8 @@ def flash_attention_kernel(
     # at their original width while improving narrow-head MXU mapping.
     pv_width = 120 if v_dim == 72 else max(v_dim, NUM_LANES)
     fuse_pv_rowsum = (
-        bound is not None
+        (config.use_cauchy_schwarz_softmax or config.fwd_pv_rowsum)
+        and bound is not None
         and v_dim % NUM_SUBLANES == 0
         and pv_width - v_dim >= NUM_SUBLANES
     )
@@ -697,8 +831,9 @@ def flash_attention_kernel(
 
   def body(
       kv_compute_index,
-      _,
+      carry,
       has_partial_mask=False,
+      apply_segment_mask: bool = True,
       fixed_max_bound=None,
       q_native=None,
       use_m_scratch_bound: bool = False,
@@ -707,6 +842,7 @@ def flash_attention_kernel(
       kvmajor_body(
           kv_compute_index,
           has_partial_mask,
+          apply_segment_mask=apply_segment_mask,
           fixed_max_bound=fixed_max_bound,
           q_native=q_native,
           use_m_scratch_bound=use_m_scratch_bound,
@@ -717,11 +853,16 @@ def flash_attention_kernel(
         fixed_max_bound if fixed_max_bound is not None else max_logit_estimate
     )
     use_fixed = use_m_scratch_bound or (bound is not None)
-    m_prev = m_scratch_ref[...] if (not use_fixed or use_m_scratch_bound) else None
-    l_prev = l_scratch_ref[...]
+    if carry is None:
+      m_prev = (
+          m_scratch_ref[...] if (not use_fixed or use_m_scratch_bound) else None
+      )
+      l_prev = None if pack_rowsum else l_scratch_ref[...]
+    else:
+      m_prev, l_prev, o_prev = carry
     if m_prev is not None:
       assert m_prev.shape == (bq, NUM_LANES)
-    assert l_prev.shape == (bq, NUM_LANES)
+    assert pack_rowsum or l_prev.shape == (bq, NUM_LANES)
 
     q = q_ref[...] if config.q_layout == HEAD_DIM_MINOR else q_ref[...].T
     if config.use_base2_exp and config.softmax_scale is None:
@@ -744,21 +885,23 @@ def flash_attention_kernel(
           qk *= jnp.float32(LOG2E)
 
     assert qk.shape == (bq, bkv_compute)
+    use_seg_mask = apply_segment_mask and (
+        not config.segment_mask_on_partial_only or has_partial_mask
+    )
     apply_mask_and_soft_cap = functools.partial(
         _apply_mask_and_soft_cap,
         qk,
         mask_value,
         mask_ref,
         q_sequence_ref,
-        q_segment_ids_ref
-        if (not config.segment_mask_on_partial_only or has_partial_mask)
-        else None,
-        kv_segment_ids_ref
-        if (not config.segment_mask_on_partial_only or has_partial_mask)
-        else None,
+        q_segment_ids_ref if use_seg_mask else None,
+        kv_segment_ids_ref if use_seg_mask else None,
         attn_logits_soft_cap=attn_logits_soft_cap,
         k_slice=slice_k,
-        k_offset=j * bkv + kv_compute_index * bkv_compute,
+        k_offset=(
+            j * (bkv_compute if align_subtiles else bkv)
+            + kv_compute_index * bkv_compute
+        ),
         bq=bq,
         mask_function=mask_function,
         has_partial_mask=has_partial_mask,
@@ -767,7 +910,14 @@ def flash_attention_kernel(
     qk = apply_mask_and_soft_cap()
 
     if not use_fixed:
-      m_curr = qk.max(axis=-1)[:, None]  # pytype: disable=attribute-error
+      if groups_per_window == 4 and bkv_compute == 4 * NUM_LANES:
+        # Fold four lane groups into one before the cross-lane reduction.
+        split = 2 * NUM_LANES
+        half = jnp.maximum(qk[:, :split], qk[:, split:])
+        quarter = jnp.maximum(half[:, :NUM_LANES], half[:, NUM_LANES:])
+        m_curr = quarter.max(axis=-1, keepdims=True)
+      else:
+        m_curr = qk.max(axis=-1)[:, None]  # pytype: disable=attribute-error
       assert m_curr.shape == (bq, 1)
       m_next = jnp.maximum(m_prev, m_curr)
       assert m_next.shape == (bq, NUM_LANES)
@@ -789,29 +939,65 @@ def flash_attention_kernel(
       s_curr = exp(qk - bound)
     assert s_curr.shape == (bq, bkv_compute)
 
-    l_curr = jax.lax.broadcast_in_dim(s_curr.sum(axis=-1), l_prev.shape, (0,))
-    assert l_curr.shape == (bq, NUM_LANES)
-
+    pv_rowsum = (
+        config.fwd_pv_rowsum
+        and not use_fixed
+        and config.v_layout == QKVLayout.SEQ_MINOR
+        and v_ref.dtype == jnp.bfloat16
+        and head_dim_v <= NUM_LANES
+    )
+    if pack_rowsum:
+      # The extra columns of P @ [V | 1] obey the same online recurrence
+      # as O. Keep them in the accumulator until the last KV program.
+      v = jnp.pad(
+          v_ref[:, slice_k], ((0, NUM_LANES - head_dim_v), (0, 0)),
+          constant_values=1,
+      )
+      pv = lax.dot_general(
+          s_curr, v, NT_DIM_NUMBERS, preferred_element_type=jnp.float32
+      )
+      if carry is not None and o_prev is None:
+        # The packed denominator starts at zero along with the numerator.
+        return m_next, None, pv
+      alpha = exp(m_prev - m_next)
+      if carry is not None:
+        return m_next, l_prev, alpha * o_prev + pv
+      m_scratch_ref[...] = m_next
+      o_scratch_ref[...] = alpha * o_scratch_ref[...] + pv
+      return
+    if pv_rowsum:
+      # Use the upper half of the same 256-wide dot for P @ 1. Its 128
+      # identical columns already match the replicated online denominator.
+      v = v_ref[:, slice_k]
+      padded = jnp.pad(v, ((0, NUM_LANES - head_dim_v), (0, 0)))
+      augmented = jnp.concatenate((padded, jnp.ones_like(padded)), axis=0)
+      pv = lax.dot_general(
+          s_curr, augmented, NT_DIM_NUMBERS, preferred_element_type=jnp.float32
+      )
+      o_curr = pv[:, :head_dim_v]
+      l_curr = pv[:, NUM_LANES:]
+    else:
+      l_curr = lax.broadcast_in_dim(s_curr.sum(axis=-1), l_prev.shape, (0,))
     if not use_fixed:
       alpha = exp(m_prev - m_next)
       l_next = l_curr + alpha * l_prev
-      m_scratch_ref[...], l_scratch_ref[...] = m_next, l_next
+      if carry is None:
+        m_scratch_ref[...], l_scratch_ref[...] = m_next, l_next
     else:
       alpha = None
       l_scratch_ref[...] = l_curr + l_prev
 
-    sv_dims = (
-        NN_DIM_NUMBERS if config.v_layout == HEAD_DIM_MINOR else NT_DIM_NUMBERS
-    )
-    if config.v_layout == HEAD_DIM_MINOR:
-      v = v_ref[slice_k, :]
-    else:
-      v = v_ref[:, slice_k]
-    o_curr = lax.dot_general(s_curr, v, sv_dims)
+    if not pv_rowsum:
+      if config.v_layout == HEAD_DIM_MINOR:
+        o_curr = lax.dot_general(s_curr, v_ref[slice_k, :], NN_DIM_NUMBERS)
+      else:
+        o_curr = lax.dot_general(s_curr, v_ref[:, slice_k], NT_DIM_NUMBERS)
 
     if not use_fixed:
       alpha_o = jnp.tile(alpha, (1, head_dim_v_repeats))
       alpha_o = alpha_o[..., : o_scratch_ref.shape[-1]]
+      if carry is not None:
+        return m_next, l_next, alpha_o * o_prev + o_curr
       o_scratch_ref[...] = alpha_o * o_scratch_ref[...] + o_curr
     else:
       o_scratch_ref[...] = o_scratch_ref[...] + o_curr
@@ -821,59 +1007,112 @@ def flash_attention_kernel(
       k_ref.shape[0 if config.k_layout == HEAD_DIM_MINOR else 1] // bkv_compute
   )
 
-  if packed_subtile_mask:
-    all_full_code = sum(2 << (2 * s) for s in range(num_iters))
-    all_full_i32 = jnp.int32(np.uint32(all_full_code).astype(np.int32))
-    is_all_full = kind == all_full_i32
-    unroll_all_full = config.fwd_kv_unroll and num_iters <= 2
+  if cs_bound_ref is not None:
+    if subtile_mask_ref is not None:
+      subtile_word = subtile_mask_ref[grid_idx].astype(jnp.int32)
+      all_full_code = sum(2 << (2 * s) for s in range(num_iters))
+      all_full_i32 = jnp.int32(np.uint32(all_full_code).astype(np.int32))
+      is_all_full = subtile_word == all_full_i32
+      unroll_all_full = config.fwd_kv_unroll and num_iters <= 2
 
-    def _subtile_kind(s):
-      return lax.shift_right_logical(kind, s * jnp.int32(2)) & jnp.int32(3)
+      def _subtile_kind(s):
+        return lax.shift_right_logical(subtile_word, s * jnp.int32(2)) & jnp.int32(3)
 
-    def _online_subtile_step(s, _):
-      sk = _subtile_kind(s)
+      def _run_cs_subtiles(has_partial_mask: bool):
+        def _online_subtile_step(s, _):
+          sk = _subtile_kind(s)
 
-      @pl.when(sk == 2)
-      def _():
-        body(s, None, has_partial_mask=False)
+          @pl.when(sk == 2)
+          def _():
+            body(
+                s,
+                None,
+                has_partial_mask=has_partial_mask,
+                apply_segment_mask=False,
+            )
 
-      @pl.when(sk == 1)
-      def _():
-        body(s, None, has_partial_mask=True)
+          @pl.when(sk == 1)
+          def _():
+            body(
+                s,
+                None,
+                has_partial_mask=has_partial_mask,
+                apply_segment_mask=True,
+            )
 
-    if cs_bound_ref is not None:
-      def _cs_subtile_step(s, _):
-        sk = _subtile_kind(s)
+        def _cs_subtile_step(s, _):
+          sk = _subtile_kind(s)
 
-        @pl.when(sk == 2)
+          @pl.when(sk == 2)
+          def _():
+            body(
+                s,
+                None,
+                has_partial_mask=has_partial_mask,
+                apply_segment_mask=False,
+                fixed_max_bound=None if in_kernel_cs else cs_bound,
+                use_m_scratch_bound=in_kernel_cs,
+            )
+
+          @pl.when(sk == 1)
+          def _():
+            body(
+                s,
+                None,
+                has_partial_mask=has_partial_mask,
+                apply_segment_mask=True,
+                fixed_max_bound=None if in_kernel_cs else cs_bound,
+                use_m_scratch_bound=in_kernel_cs,
+            )
+
+        @pl.when(jnp.logical_and(is_all_full, use_cs))
         def _():
-          body(
-              s,
+          q_nat = (
+              _load_resident_q()
+              if (native_layout and unroll_all_full)
+              else None
+          )
+          lax.fori_loop(
+              0,
+              num_iters,
+              partial(
+                  body,
+                  has_partial_mask=has_partial_mask,
+                  apply_segment_mask=False,
+                  fixed_max_bound=None if in_kernel_cs else cs_bound,
+                  q_native=q_nat,
+                  use_m_scratch_bound=in_kernel_cs,
+              ),
               None,
-              has_partial_mask=False,
-              fixed_max_bound=None if in_kernel_cs else cs_bound,
-              use_m_scratch_bound=in_kernel_cs,
+              unroll=unroll_all_full,
           )
 
-        @pl.when(sk == 1)
+        @pl.when(jnp.logical_and(jnp.logical_not(is_all_full), use_cs))
         def _():
-          body(
-              s,
-              None,
-              has_partial_mask=True,
-              fixed_max_bound=None if in_kernel_cs else cs_bound,
-              use_m_scratch_bound=in_kernel_cs,
-          )
+          lax.fori_loop(0, num_iters, _cs_subtile_step, None, unroll=False)
 
+        @pl.when(jnp.logical_not(use_cs))
+        def _():
+          lax.fori_loop(0, num_iters, _online_subtile_step, None, unroll=False)
+
+      if mask_ref is None and mask_function is None:
+        @pl.when(should_run)
+        def _():
+          _run_cs_subtiles(has_partial_mask=False)
+      else:
+        @pl.when(jnp.logical_and(should_not_mask, should_run))
+        def _():
+          _run_cs_subtiles(has_partial_mask=False)
+
+        @pl.when(jnp.logical_and(jnp.logical_not(should_not_mask), should_run))
+        def _():
+          _run_cs_subtiles(has_partial_mask=True)
+    else:
       @pl.when(
-          jnp.logical_and(jnp.logical_and(is_all_full, should_run), use_cs)
+          jnp.logical_and(jnp.logical_and(should_not_mask, should_run), use_cs)
       )
       def _():
-        q_nat = (
-            _load_resident_q()
-            if (native_layout and unroll_all_full)
-            else None
-        )
+        q_nat = _load_resident_q() if native_layout else None
         lax.fori_loop(
             0,
             num_iters,
@@ -884,122 +1123,256 @@ def flash_attention_kernel(
                 use_m_scratch_bound=in_kernel_cs,
             ),
             None,
-            unroll=unroll_all_full,
+            unroll=config.fwd_kv_unroll,
         )
 
       @pl.when(
           jnp.logical_and(
-              jnp.logical_and(jnp.logical_not(is_all_full), should_run),
+              jnp.logical_and(jnp.logical_not(should_not_mask), should_run),
               use_cs,
           )
       )
       def _():
-        lax.fori_loop(0, num_iters, _cs_subtile_step, None, unroll=False)
-
-      @pl.when(jnp.logical_and(should_run, jnp.logical_not(use_cs)))
-      def _():
-        lax.fori_loop(0, num_iters, _online_subtile_step, None, unroll=False)
-    else:
-      @pl.when(jnp.logical_and(is_all_full, should_run))
-      def _():
-        q_nat = (
-            _load_resident_q()
-            if (native_layout and unroll_all_full)
-            else None
-        )
+        q_nat = _load_resident_q() if native_layout else None
         lax.fori_loop(
             0,
             num_iters,
-            partial(body, q_native=q_nat),
+            partial(
+                body,
+                has_partial_mask=True,
+                fixed_max_bound=None if in_kernel_cs else cs_bound,
+                q_native=q_nat,
+                use_m_scratch_bound=in_kernel_cs,
+            ),
             None,
-            unroll=unroll_all_full,
+            unroll=config.fwd_kv_unroll,
         )
 
-      @pl.when(jnp.logical_and(jnp.logical_not(is_all_full), should_run))
+      @pl.when(
+          jnp.logical_and(
+              jnp.logical_and(should_not_mask, should_run),
+              jnp.logical_not(use_cs),
+          )
+      )
       def _():
-        lax.fori_loop(0, num_iters, _online_subtile_step, None, unroll=False)
-  elif cs_bound_ref is not None:
-    @pl.when(
-        jnp.logical_and(jnp.logical_and(should_not_mask, should_run), use_cs)
-    )
-    def _():
-      q_nat = _load_resident_q() if native_layout else None
-      lax.fori_loop(
-          0,
-          num_iters,
-          partial(
-              body,
-              fixed_max_bound=None if in_kernel_cs else cs_bound,
-              q_native=q_nat,
-              use_m_scratch_bound=in_kernel_cs,
-          ),
-          None,
-          unroll=config.fwd_kv_unroll,
-      )
-
-    @pl.when(
-        jnp.logical_and(
-            jnp.logical_and(jnp.logical_not(should_not_mask), should_run),
-            use_cs,
+        q_nat = _load_resident_q() if native_layout else None
+        lax.fori_loop(
+            0, num_iters, partial(body, q_native=q_nat), None, unroll=False
         )
-    )
-    def _():
-      q_nat = _load_resident_q() if native_layout else None
-      lax.fori_loop(
-          0,
-          num_iters,
-          partial(
-              body,
-              has_partial_mask=True,
-              fixed_max_bound=None if in_kernel_cs else cs_bound,
-              q_native=q_nat,
-              use_m_scratch_bound=in_kernel_cs,
-          ),
-          None,
-          unroll=config.fwd_kv_unroll,
-      )
 
-    @pl.when(
-        jnp.logical_and(
-            jnp.logical_and(should_not_mask, should_run),
-            jnp.logical_not(use_cs),
-        )
-    )
-    def _():
-      q_nat = _load_resident_q() if native_layout else None
-      lax.fori_loop(
-          0, num_iters, partial(body, q_native=q_nat), None, unroll=False
+      @pl.when(
+          jnp.logical_and(
+              jnp.logical_and(jnp.logical_not(should_not_mask), should_run),
+              jnp.logical_not(use_cs),
+          )
       )
-
-    @pl.when(
-        jnp.logical_and(
-            jnp.logical_and(jnp.logical_not(should_not_mask), should_run),
-            jnp.logical_not(use_cs),
+      def _():
+        q_nat = _load_resident_q() if native_layout else None
+        lax.fori_loop(
+            0,
+            num_iters,
+            partial(body, has_partial_mask=True, q_native=q_nat),
+            None,
+            unroll=False,
         )
-    )
-    def _():
-      q_nat = _load_resident_q() if native_layout else None
-      lax.fori_loop(
-          0,
-          num_iters,
-          partial(body, has_partial_mask=True, q_native=q_nat),
-          None,
-          unroll=False,
-      )
   else:
+    if groups_per_window > 1:
+      num_iters = 8
+
+    def run_window(has_partial_mask, start=0, packed_mask=None):
+      if packed_mask is not None:
+
+        def subtile_step(t, _):
+          st = (packed_mask >> (2 * t)) & 3
+
+          @pl.when(st == 2)
+          def _():
+            body(
+                start + t,
+                None,
+                has_partial_mask=has_partial_mask,
+                apply_segment_mask=False,
+            )
+
+          @pl.when(st == 1)
+          def _():
+            body(
+                start + t,
+                None,
+                has_partial_mask=has_partial_mask,
+                apply_segment_mask=True,
+            )
+
+        if num_iters == 1:
+          subtile_step(0, None)
+        else:
+          all_full_val = sum(2 << (2 * t) for t in range(num_iters))
+          if num_iters == 16:
+            all_full_val -= 1 << 32  # Interpret 0xAAAAAAAA as signed int32.
+          odd_mask = sum(1 << (2 * t) for t in range(num_iters))
+          is_all_full = packed_mask == all_full_val
+          is_all_active_partial = jnp.logical_and(
+              jnp.logical_not(is_all_full),
+              ((packed_mask | (packed_mask >> 1)) & odd_mask) == odd_mask,
+          )
+          has_empty = jnp.logical_not(
+              jnp.logical_or(is_all_full, is_all_active_partial)
+          )
+
+          coalesce = align_subtiles and config.fwd_coalesce_subtiles
+
+          def run_group(first, masked):
+            # The aligned path packs L into O. Keep the original QK/PV and
+            # online recurrence for each subtile, in ascending KV order.
+            state = None
+            if config.fwd_carry:
+              state = m_scratch_ref[...], None, o_scratch_ref[...]
+            for offset, apply_mask in enumerate(masked):
+              state = body(
+                  start + first + offset, state, has_partial_mask, apply_mask
+              )
+            if state is not None:
+              m_scratch_ref[...], o_scratch_ref[...] = state[0], state[2]
+
+          if coalesce:
+            # A segment may start or end inside the first or last subtile.
+            # Only skip comparisons if all six interior states are full.
+            edges = is_all_active_partial & ((packed_mask & 0x3FFC) == 0x2AA8)
+            is_all_active_partial &= ~edges
+
+            @pl.when(edges)
+            def _():
+              run_group(0, (True,) + (False,) * 6 + (True,))
+
+          def run_dense(apply_segment_mask):
+            # A fully active program has no intervening writes from the sparse
+            # loop. Expose its recurrence to the scheduler without reordering KV.
+            state = None
+            if config.fwd_carry and max_logit_estimate is None and not native_layout:
+              state = (
+                  m_scratch_ref[...],
+                  None if pack_rowsum else l_scratch_ref[...],
+                  o_scratch_ref[...],
+              )
+
+            def advance(t, carry):
+              return body(start + t, carry, has_partial_mask, apply_segment_mask)
+
+            state = lax.fori_loop(
+                0,
+                num_iters,
+                advance,
+                state,
+                unroll=config.fwd_kv_unroll,
+            )
+            if state is not None:
+              m_scratch_ref[...] = state[0]
+              if not pack_rowsum:
+                l_scratch_ref[...] = state[1]
+              o_scratch_ref[...] = state[2]
+
+          @pl.when(is_all_full)
+          def _():
+            run_dense(False)
+
+          @pl.when(is_all_active_partial)
+          def _():
+            run_dense(True)
+
+          @pl.when(has_empty)
+          def _():
+            def step(bits):
+              if coalesce:
+                t, four, two, first_three_full, remaining = _next_subtile_group(bits)
+                # The fourth subtile can be a partial boundary. Mixed runs
+                # retain exact ID checks across the entire group.
+                @pl.when(four & first_three_full)
+                def _():
+                  run_group(t, (False, False, False, True))
+
+                @pl.when(four & ~first_three_full)
+                def _():
+                  run_group(t, (True,) * 4)
+
+                @pl.when(two)
+                def _():
+                  run_group(t, (True, True))
+
+                @pl.when(~(four | two))
+                def _():
+                  subtile_step(t, None)
+
+                return remaining
+
+              # Each live state (01 partial, 10 full) has exactly one set bit.
+              # Consume in KV order. The high bit can be set for 16 subtiles.
+              lowest = bits & -bits
+              t = (31 - lax.clz(lowest)) >> 1
+              subtile_step(t, None)
+              return bits ^ lowest
+
+            lax.while_loop(lambda bits: bits != 0, step, packed_mask)
+      else:
+        lax.fori_loop(
+            0,
+            num_iters,
+            partial(body, has_partial_mask=has_partial_mask),
+            None,
+            unroll=config.fwd_kv_unroll,
+        )
+
+    if seed_first_group:
+      @pl.when(seed)
+      def _():
+        state = (jnp.full_like(m_scratch_ref, mask_value), None, None)
+        for t in range(8):
+          state = body(t, state, apply_segment_mask=(t == 0))
+        m_scratch_ref[...], o_scratch_ref[...] = state[0], state[2]
+
+      # Keep the second half, including the sign bit of its last state.
+      states = jnp.where(seed, states & -65536, states)
+
+    def run_subtiles(has_partial_mask: bool):
+      if groups_per_window > 1:
+        # Reuse one eight-subtile body for every group in this DMA.
+        # Keep the outer loop rolled to avoid duplicating the entire ISA.
+        def run_eight(i, _):
+          if groups_per_window == 4:
+            bits = jnp.where(i < 2, states, upper)
+            word = (bits >> (16 * (i & 1))) & 0xFFFF
+          else:
+            word = (states >> (16 * i)) & 0xFFFF
+
+          @pl.when(word != 0)
+          def _():
+            run_window(has_partial_mask, 8 * i, word)
+
+        if groups_per_window == 4:
+          # Each word holds two groups. Trim only the empty suffix, keeping
+          # holes and the sign bit of the last subtile in each word intact.
+          group_count = jnp.where(
+              upper != 0,
+              jnp.where((upper >> 16) != 0, 4, 3),
+              jnp.where((states >> 16) != 0, 2, 1),
+          )
+        else:
+          group_count = groups_per_window
+        lax.fori_loop(0, group_count, run_eight, None, unroll=False)
+      elif align_subtiles:
+        run_window(has_partial_mask, packed_mask=states)
+      elif subtile_mask_ref is not None:
+        word = subtile_mask_ref[grid_idx].astype(jnp.int32)
+        run_window(has_partial_mask, packed_mask=word)
+      else:
+        run_window(has_partial_mask)
+
     @pl.when(jnp.logical_and(should_not_mask, should_run))
     def _():
-      lax.fori_loop(0, num_iters, body, None, unroll=config.fwd_kv_unroll)
+      run_subtiles(has_partial_mask=False)
 
     @pl.when(jnp.logical_and(jnp.logical_not(should_not_mask), should_run))
     def _():
-      lax.fori_loop(
-          0,
-          num_iters,
-          partial(body, has_partial_mask=True),
-          None,
-          unroll=config.fwd_kv_unroll,
-      )
+      run_subtiles(has_partial_mask=True)
 
   @pl.when(should_write)
   def end():
@@ -1023,15 +1396,20 @@ def flash_attention_kernel(
       if max_logits_ref is not None:
         max_logits_ref[...] = m_native.astype(max_logits_ref.dtype)
       return
-    l = l_scratch_ref[...]
+    if pack_rowsum:
+      l = jnp.broadcast_to(
+          o_scratch_ref[:, head_dim_v:head_dim_v + 1], (bq, NUM_LANES)
+      )
+    else:
+      l = l_scratch_ref[...]
     m = m_scratch_ref[...]
     if fuse_reciprocal:  # allows fusing reciprocal out of the kernel
       denominator = jnp.where(l == 0, 1.0, l)
       l_inv = jnp.tile(1.0 / denominator, (1, head_dim_v_repeats))
       l_inv = l_inv[..., : o_scratch_ref.shape[-1]]
-      o_ref[...] = (o_scratch_ref[...] * l_inv).astype(o_ref.dtype)
+      o_ref[...] = (o_scratch_ref[...] * l_inv)[:, :head_dim_v].astype(o_ref.dtype)
     else:
-      o_ref[...] = o_scratch_ref[...].astype(o_ref.dtype)
+      o_ref[...] = o_scratch_ref[:, :head_dim_v].astype(o_ref.dtype)
     if logsumexp_ref is not None:
       assert logsumexp_ref.shape == (
           (NUM_SUBLANES, bq) if config.compact_stats_output else (bq, NUM_LANES)
@@ -1077,116 +1455,6 @@ def _downcast_smem_array(arr: jax.Array, max_value: int) -> jax.Array:
   if max_value <= np.iinfo(np.int16).max:
     return arr.astype(jnp.int16)
   return arr.astype(jnp.int32)
-
-
-def _prune_full_mask_by_segments(
-    q_seg: jax.Array,
-    kv_seg: jax.Array,
-    bq: int,
-    bkv: int,
-    bkv_compute: int | None = None,
-) -> tuple[MaskInfo, jax.Array, jax.Array, bool]:
-  """Builds a dynamic sparse MaskInfo with optional 2-bit subtile states."""
-  q_blocks = q_seg.shape[0] // bq
-  kv_blocks = kv_seg.shape[0] // bkv
-  sub_per_blk = (
-      1
-      if (
-          bkv_compute is None
-          or bkv == bkv_compute
-          or bkv % bkv_compute != 0
-          or bkv // bkv_compute > 16
-      )
-      else bkv // bkv_compute
-  )
-  packed_subtiles = sub_per_blk > 1
-  fine_bkv = bkv // sub_per_blk
-  fine_kv_blocks = kv_seg.shape[0] // fine_bkv
-
-  q_tiled = q_seg.reshape(q_blocks, bq)
-  kv_tiled = kv_seg.reshape(fine_kv_blocks, fine_bkv)
-
-  q_min = jnp.min(q_tiled, axis=1)
-  q_max = jnp.max(q_tiled, axis=1)
-  kv_min = jnp.min(kv_tiled, axis=1)
-  kv_max = jnp.max(kv_tiled, axis=1)
-
-  # Treat segment_id == 0 separately from non-zero IDs so trailing zero-padded
-  # KV blocks (e.g., [469, ..., 0]) do not inflate [min, max] to [0, 469],
-  # while still matching 0 == 0 whenever both blocks contain 0.
-  i32_max = jnp.int32(np.iinfo(np.int32).max)
-  i32_min = jnp.int32(np.iinfo(np.int32).min)
-  q_nz_min = jnp.min(jnp.where(q_tiled != 0, q_tiled, i32_max), axis=1)
-  q_nz_max = jnp.max(jnp.where(q_tiled != 0, q_tiled, i32_min), axis=1)
-  kv_nz_min = jnp.min(jnp.where(kv_tiled != 0, kv_tiled, i32_max), axis=1)
-  kv_nz_max = jnp.max(jnp.where(kv_tiled != 0, kv_tiled, i32_min), axis=1)
-  q_has_zero = jnp.any(q_tiled == 0, axis=1)
-  kv_has_zero = jnp.any(kv_tiled == 0, axis=1)
-
-  # Conservative interval overlap: zero false negatives for any int32 segment IDs.
-  nz_overlap = (q_nz_min[:, None] <= kv_nz_max[None, :]) & (
-      kv_nz_min[None, :] <= q_nz_max[:, None]
-  )
-  overlap = nz_overlap | (q_has_zero[:, None] & kv_has_zero[None, :])
-  full_same = (
-      (q_min[:, None] == q_max[:, None])
-      & (kv_min[None, :] == kv_max[None, :])
-      & (q_min[:, None] == kv_min[None, :])
-  )
-  # 0 = disjoint, 1 = partial overlap, 2 = entire subtile shares one segment ID.
-  fine_mask_2d = jnp.where(full_same, 2, jnp.where(overlap, 1, 0)).astype(
-      jnp.int32
-  )
-
-  if packed_subtiles:
-    fine_3d = fine_mask_2d.reshape(q_blocks, kv_blocks, sub_per_blk)
-    active_mask = jnp.any(fine_3d > 0, axis=-1)
-    shifts = (2 * jnp.arange(sub_per_blk, dtype=jnp.uint32))[None, None, :]
-    block_mask_2d = jnp.sum(
-        fine_3d.astype(jnp.uint32) << shifts, axis=-1
-    ).astype(jnp.int32)
-    bm_dtype = jnp.int32
-  else:
-    block_mask_2d = fine_mask_2d
-    active_mask = block_mask_2d > 0
-    bm_dtype = jnp.int8
-
-  # Keep a kind=0 sentinel on col 0 for completely unmatched Q rows so init/end
-  # write clean zeros to HBM without running the compute body.
-  empty_rows = ~jnp.any(active_mask, axis=1)
-  first_col = jnp.arange(kv_blocks, dtype=jnp.int32) == 0
-  visit_mask = active_mask | (empty_rows[:, None] & first_col[None, :])
-
-  max_blocks = q_blocks * kv_blocks
-  num_active_blocks = jnp.sum(visit_mask, dtype=jnp.int32)[None]
-  active_indices = jnp.argwhere(visit_mask, size=max_blocks, fill_value=-1)
-  raw_rows = active_indices[:, 0].astype(jnp.int32)
-  raw_cols = active_indices[:, 1].astype(jnp.int32)
-  valid = jnp.arange(max_blocks, dtype=jnp.int32) < num_active_blocks[0]
-
-  # Compute row boundaries on -1-padded raw_rows so the final active entry
-  # always gets bounds_end=1 even if it belongs to Q row 0.
-  bounds_start, bounds_end = mask_info_lib.find_bounds(raw_rows)
-
-  active_rows = jnp.where(valid, raw_rows, 0)
-  active_cols = jnp.where(valid, raw_cols, 0)
-  block_mask = jnp.where(valid, block_mask_2d[active_rows, active_cols], 0)
-
-  pruned_mask_info = MaskInfo(
-      mask_next=None,
-      active_rows=_downcast_smem_array(active_rows, max(q_blocks - 1, 0)),
-      active_cols=_downcast_smem_array(active_cols, max(kv_blocks - 1, 0)),
-      block_mask=block_mask.astype(bm_dtype),
-      num_active_blocks=num_active_blocks,
-      partial_mask_blocks=None,
-      q_sequence=None,
-  )
-  return (
-      pruned_mask_info,
-      bounds_start.astype(jnp.int8),
-      bounds_end.astype(jnp.int8),
-      packed_subtiles,
-  )
 
 
 def _compute_active_kv_cs_stats_pallas(
@@ -1394,6 +1662,413 @@ def _compute_active_kv_cs_stats_pallas(
   return k_mean_out, k_max_norm_out[:, 0, 0]
 
 
+_SEGMENT_BITMASK_WORDS = 8
+_SEGMENT_BITMASK_BUCKETS = _SEGMENT_BITMASK_WORDS * 32
+
+
+def _segment_block_bitmask(
+    segs: jax.Array, valid: jax.Array | None = None
+) -> jax.Array:
+  """Returns a `[..., num_blocks, 8]` uint32 modulo-256 bitmask per block."""
+  buckets = segs.astype(jnp.int32) & (_SEGMENT_BITMASK_BUCKETS - 1)
+  words = buckets >> 5
+  bits = jnp.left_shift(jnp.uint32(1), (buckets & 31).astype(jnp.uint32))
+  word_eq = words[..., None] == jnp.arange(
+      _SEGMENT_BITMASK_WORDS, dtype=jnp.int32
+  )
+  if valid is not None:
+    word_eq = word_eq & valid[..., None]
+  return jnp.bitwise_or.reduce(
+      jnp.where(word_eq, bits[..., None], jnp.uint32(0)), axis=-2
+  )
+
+
+def _segment_class_stats(
+    segs: jax.Array, valid: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Returns `(min, max, bitmask)` per block restricted to `valid` entries."""
+  info = jnp.iinfo(segs.dtype)
+  hi_fill = jnp.asarray(info.max, dtype=segs.dtype)
+  lo_fill = jnp.asarray(info.min, dtype=segs.dtype)
+  lo = jnp.min(jnp.where(valid, segs, hi_fill), axis=-1)
+  hi = jnp.max(jnp.where(valid, segs, lo_fill), axis=-1)
+  return lo, hi, _segment_block_bitmask(segs, valid)
+
+
+def _onehot_lookup(table: jax.Array, idx: jax.Array) -> jax.Array:
+  """Returns `table[idx]` without emitting an XLA gather."""
+  onehot = idx[..., None] == jnp.arange(table.shape[-1], dtype=idx.dtype)
+  return jnp.sum(jnp.where(onehot, table, jnp.zeros_like(table)), axis=-1)
+
+
+def _onehot_lookup_words(table: jax.Array, idx: jax.Array) -> jax.Array:
+  """Indexes `table` along axis `-2` via bitwise-OR to avoid XLA gathers."""
+  onehot = idx[..., None] == jnp.arange(table.shape[-2], dtype=idx.dtype)
+  return jnp.bitwise_or.reduce(
+      jnp.where(onehot[..., None], table, jnp.uint32(0)), axis=-2
+  )
+
+
+def _onehot_lookup_bool(table: jax.Array, idx: jax.Array) -> jax.Array:
+  """Indexes a boolean `table` along axis `-1` without an XLA gather."""
+  onehot = idx[..., None] == jnp.arange(table.shape[-1], dtype=idx.dtype)
+  return jnp.any(onehot & table, axis=-1)
+
+
+def _segment_block_overlap(
+    segment_ids: base.SegmentIds,
+    q_idx: jax.Array | None = None,
+    kv_idx: jax.Array | None = None,
+    *,
+    q_blocks: int,
+    kv_blocks: int,
+    bq: int,
+    bkv: int,
+) -> jax.Array:
+  """Returns whether each `(q_idx, kv_idx)` tile can share any segment id."""
+  q_segs = segment_ids.q.reshape(q_blocks, bq)
+  kv_segs = segment_ids.kv.reshape(kv_blocks, bkv)
+
+  def _class_overlap(
+      q_stats: tuple[jax.Array, jax.Array, jax.Array],
+      kv_stats: tuple[jax.Array, jax.Array, jax.Array],
+  ) -> jax.Array:
+    q_lo, q_hi, q_masks = q_stats
+    kv_lo, kv_hi, kv_masks = kv_stats
+    if q_idx is None and kv_idx is None:
+      interval_overlap = (q_hi[:, None] >= kv_lo[None, :]) & (
+          kv_hi[None, :] >= q_lo[:, None]
+      )
+      bitmask_overlap = jnp.any(
+          (q_masks[:, None, :] & kv_masks[None, :, :]) != 0, axis=-1
+      )
+    else:
+      assert q_idx is not None and kv_idx is not None
+      q_lo = _onehot_lookup(q_lo, q_idx)
+      q_hi = _onehot_lookup(q_hi, q_idx)
+      kv_lo = _onehot_lookup(kv_lo, kv_idx)
+      kv_hi = _onehot_lookup(kv_hi, kv_idx)
+      q_masks = _onehot_lookup_words(q_masks, q_idx)
+      kv_masks = _onehot_lookup_words(kv_masks, kv_idx)
+      interval_overlap = (q_hi >= kv_lo) & (kv_hi >= q_lo)
+      bitmask_overlap = jnp.any((q_masks & kv_masks) != 0, axis=-1)
+    return interval_overlap & bitmask_overlap
+
+  pos_overlap = _class_overlap(
+      _segment_class_stats(q_segs, q_segs > 0),
+      _segment_class_stats(kv_segs, kv_segs > 0),
+  )
+  neg_overlap = _class_overlap(
+      _segment_class_stats(q_segs, q_segs < 0),
+      _segment_class_stats(kv_segs, kv_segs < 0),
+  )
+  q_has_zero = jnp.any(q_segs == 0, axis=-1)
+  kv_has_zero = jnp.any(kv_segs == 0, axis=-1)
+  if q_idx is None and kv_idx is None:
+    zero_overlap = q_has_zero[:, None] & kv_has_zero[None, :]
+  else:
+    assert q_idx is not None and kv_idx is not None
+    zero_overlap = _onehot_lookup_bool(
+        q_has_zero, q_idx
+    ) & _onehot_lookup_bool(kv_has_zero, kv_idx)
+  return _unvmap_any_p.bind(pos_overlap | zero_overlap | neg_overlap)
+
+
+def _segment_subtile_mask(
+    segment_ids: base.SegmentIds,
+    q_idx: jax.Array | None = None,
+    kv_idx: jax.Array | None = None,
+    *,
+    q_blocks: int,
+    kv_blocks: int,
+    bq: int,
+    bkv: int,
+    bkv_compute: int,
+) -> jax.Array:
+  """Returns packed 2-bit per-sub-tile segment states (0=empty, 1=partial, 2=full)."""
+  num_iters = bkv // bkv_compute
+  q_segs = segment_ids.q.reshape(q_blocks, bq)
+  kv_sub_segs = segment_ids.kv.reshape(kv_blocks, num_iters, bkv_compute)
+  q_min = jnp.min(q_segs, axis=-1)
+  q_max = jnp.max(q_segs, axis=-1)
+  kv_min = jnp.min(kv_sub_segs, axis=-1)
+  kv_max = jnp.max(kv_sub_segs, axis=-1)
+
+  if q_idx is None and kv_idx is None:
+    non_empty = _segment_block_overlap(
+        segment_ids,
+        q_blocks=q_blocks,
+        kv_blocks=kv_blocks * num_iters,
+        bq=bq,
+        bkv=bkv_compute,
+    ).reshape(q_blocks, kv_blocks, num_iters)
+    is_full = _unvmap_all_p.bind(
+        (q_min[:, None, None] == q_max[:, None, None])
+        & (kv_min[None, :, :] == kv_max[None, :, :])
+        & (q_min[:, None, None] == kv_min[None, :, :])
+    )
+    state = jnp.where(is_full, 2, jnp.where(non_empty, 1, 0)).astype(jnp.int32)
+    shifts = 2 * jnp.arange(num_iters, dtype=jnp.int32)
+    return jnp.bitwise_or.reduce(state << shifts, axis=-1)
+
+  assert q_idx is not None and kv_idx is not None
+  q_lo = _onehot_lookup(q_min, q_idx)
+  q_hi = _onehot_lookup(q_max, q_idx)
+  q_const = q_lo == q_hi
+  packed = jnp.zeros(q_idx.shape, dtype=jnp.int32)
+  for t in range(num_iters):
+    seg_t = base.SegmentIds(
+        segment_ids.q, kv_sub_segs[:, t, :].reshape(kv_blocks * bkv_compute)
+    )
+    non_empty_t = _segment_block_overlap(
+        seg_t,
+        q_idx,
+        kv_idx,
+        q_blocks=q_blocks,
+        kv_blocks=kv_blocks,
+        bq=bq,
+        bkv=bkv_compute,
+    )
+    kv_lo_t = _onehot_lookup(kv_min[:, t], kv_idx)
+    kv_hi_t = _onehot_lookup(kv_max[:, t], kv_idx)
+    is_full_t = _unvmap_all_p.bind(
+        q_const & (kv_lo_t == kv_hi_t) & (q_lo == kv_lo_t)
+    )
+    state_t = jnp.where(is_full_t, 2, jnp.where(non_empty_t, 1, 0)).astype(
+        jnp.int32
+    )
+    packed = packed | (state_t << (2 * t))
+  return packed
+
+
+def _align_subtile_windows(
+    words: jax.Array, width: int = 8
+) -> tuple[jax.Array, jax.Array]:
+  """Shift each row to its first live subtile, keeping KV order.
+
+  Each 32-subtile DMA has two adjacent int32 words. Starts are per DMA,
+  while shifted states retain the input's word shape.
+  """
+  words_per_window = 2 if width == 32 else 1
+  word_width = width // words_per_window
+  num_windows = words.shape[1] // words_per_window
+  first = jnp.argmax(words != 0, axis=1, keepdims=True)
+  word = jnp.take_along_axis(words, first, axis=1)
+  # Each live state has one set bit. Only shift rows with empty outer
+  # windows, so neither the dropped prefix nor the wrapped suffix is live.
+  interior = (
+      (words[:, :words_per_window] == 0).all(axis=1, keepdims=True)
+      & (words[:, -words_per_window:] == 0).all(axis=1, keepdims=True)
+      & (word != 0)
+  )
+  shift = jnp.where(interior, (31 - lax.clz(word & -word)) >> 1, 0)
+  cols = jnp.arange(num_windows, dtype=jnp.int32) * width
+  if words_per_window == 2:
+    # Move a whole word before shifting the remaining 0..15 states.
+    odd = interior & ((first & 1) != 0)
+    words = jnp.where(odd, jnp.roll(words, -1, axis=1), words)
+    cols = cols + jnp.where(odd, word_width, 0)
+  # The last shifted window is empty. Clamp even its unused DMA address.
+  starts = jnp.minimum(cols + shift, (num_windows - 1) * width)
+  next_words = jnp.roll(words, -1, axis=1)
+  # A full final subtile can set bit 31. Zero-fill the vacated bits and
+  # avoid shifting by 32 when the original window is already aligned.
+  right = lax.shift_right_logical(words, 2 * shift)
+  left = next_words << ((2 * (word_width - shift)) & 31)
+  states = right | jnp.where(shift == 0, 0, left)
+  return starts, states if word_width == 16 else states & 0xFFFF
+
+
+def _refine_mask_info_with_segments(
+    mask_info: MaskInfo,
+    segment_ids: base.SegmentIds,
+    *,
+    q_blocks: int,
+    kv_blocks: int,
+    bq: int,
+    bkv: int,
+    bkv_compute: int | None = None,
+    keep_empty_rows: bool = False,
+    align_subtiles: bool = False,
+) -> tuple[
+    MaskInfo,
+    jax.Array | np.ndarray | None,
+    jax.Array | np.ndarray | None,
+    jax.Array | None,
+]:
+  """Prunes `mask_info` tiles whose q and kv `segment_ids` are disjoint."""
+  split_words = align_subtiles and bkv_compute is not None and bkv == 32 * bkv_compute
+  use_subtile_mask = (
+      bkv_compute is not None
+      and bkv % bkv_compute == 0
+      and (bkv // bkv_compute <= 16 or split_words)
+  )
+  num_rows, num_cols = q_blocks, kv_blocks
+  if mask_info.active_rows is None:
+    m_size = num_rows * num_cols
+    idx = jnp.arange(m_size, dtype=jnp.int32)
+    rows_c, cols_c = jnp.unravel_index(idx, (num_rows, num_cols))
+    block_mask = (
+        jnp.full((m_size,), 2, dtype=jnp.int8)
+        if mask_info.block_mask is None
+        else jnp.asarray(mask_info.block_mask).reshape(m_size)
+    )
+    valid_static = block_mask > 0
+    if use_subtile_mask:
+      # A memory tile whose subtiles are all skipped performs no updates.
+      # Derive its activity from the same union over vmap lanes. This avoids
+      # a second pass over the IDs for coarse ranges and 256-bit bitmaps.
+      words_per_window = 2 if split_words else 1
+      states = _segment_subtile_mask(
+          segment_ids,
+          q_blocks=q_blocks,
+          kv_blocks=kv_blocks * words_per_window,
+          bq=bq,
+          bkv=bkv // words_per_window,
+          bkv_compute=bkv_compute,
+      )
+      if align_subtiles:
+        width = bkv // bkv_compute
+        assert width in (8, 16, 32) and num_cols * width <= 4096
+        starts, states = _align_subtile_windows(states, width)
+        cols_c = starts.ravel()
+      if split_words:
+        subtile_mask = states[:, ::2].ravel()
+        # FullMask frees the block-kind slot. Sort the upper word alongside
+        # the lower word so both follow the same stable grid compaction.
+        block_mask = states[:, 1::2].ravel()
+        seg_any = (subtile_mask | block_mask) != 0
+      else:
+        subtile_mask = states.ravel()
+        seg_any = subtile_mask != 0
+    else:
+      subtile_mask = None
+      seg_any = _segment_block_overlap(
+          segment_ids,
+          q_blocks=q_blocks,
+          kv_blocks=kv_blocks,
+          bq=bq,
+          bkv=bkv,
+      ).reshape(m_size)
+    active = valid_static & seg_any
+    row_has_active = jnp.any(active.reshape(num_rows, num_cols), axis=1)
+    row_has_active_per_tile = jnp.broadcast_to(
+        row_has_active[:, None], (num_rows, num_cols)
+    ).reshape(m_size)
+    is_first_in_row = (idx % num_cols) == 0
+    keep_empty = jnp.asarray(keep_empty_rows)
+  else:
+    rows = jnp.asarray(mask_info.active_rows, dtype=jnp.int32)
+    cols = jnp.asarray(mask_info.active_cols, dtype=jnp.int32)
+    m_size = rows.size
+    num_active = jnp.asarray(mask_info.num_active_blocks, dtype=jnp.int32)
+    block_mask = (
+        jnp.full((m_size,), 2, dtype=jnp.int8)
+        if mask_info.block_mask is None
+        else jnp.asarray(mask_info.block_mask).reshape(m_size)
+    )
+    idx = jnp.arange(m_size, dtype=jnp.int32)
+    in_schedule = idx < num_active[0]
+    valid_static = (block_mask > 0) & in_schedule
+    rows_c = jnp.clip(rows, 0, num_rows - 1)
+    cols_c = jnp.clip(cols, 0, num_cols - 1)
+    seg_any = _segment_block_overlap(
+        segment_ids,
+        rows_c,
+        cols_c,
+        q_blocks=q_blocks,
+        kv_blocks=kv_blocks,
+        bq=bq,
+        bkv=bkv,
+    )
+    subtile_mask = (
+        _segment_subtile_mask(
+            segment_ids,
+            rows_c,
+            cols_c,
+            q_blocks=q_blocks,
+            kv_blocks=kv_blocks,
+            bq=bq,
+            bkv=bkv,
+            bkv_compute=bkv_compute,
+        )
+        if use_subtile_mask
+        else None
+    )
+    active = valid_static & seg_any
+    row_eq = in_schedule[:, None] & (
+        rows_c[:, None] == jnp.arange(num_rows, dtype=jnp.int32)[None, :]
+    )
+    row_has_active = jnp.any(row_eq & active[:, None], axis=0)
+    first_in_row = jnp.argmax(row_eq, axis=0).astype(jnp.int32)
+    row_has_active_per_tile = jnp.any(row_eq & row_has_active[None, :], axis=1)
+    is_first_in_row = in_schedule & (
+        idx == jnp.sum(jnp.where(row_eq, first_in_row[None, :], 0), axis=1)
+    )
+    keep_empty = jnp.asarray(keep_empty_rows) & jnp.all(jnp.any(row_eq, axis=0))
+
+  keep = active | (
+      (keep_empty | jnp.any(active))
+      & ~row_has_active_per_tile
+      & is_first_in_row
+  )
+  block_mask = jnp.where(active, block_mask, 0).astype(block_mask.dtype)
+  if subtile_mask is not None:
+    subtile_mask = jnp.where(active, subtile_mask, 0).astype(jnp.int32)
+  mask_next = (
+      None
+      if mask_info.mask_next is None
+      else jnp.asarray(mask_info.mask_next).reshape(m_size)
+  )
+
+  new_num_active = jnp.sum(keep.astype(jnp.int32), keepdims=True)
+  payload = (rows_c, cols_c, block_mask)
+  if mask_next is not None:
+    payload = (*payload, mask_next)
+  if subtile_mask is not None:
+    payload = (*payload, subtile_mask)
+  _, *payload = lax.sort(
+      ((~keep).astype(jnp.int32), *payload), num_keys=1, is_stable=True
+  )
+  is_active_slot = idx < new_num_active[0]
+  sorted_payload = [
+      jnp.where(is_active_slot, x, 0).astype(x.dtype) for x in payload
+  ]
+  rows_s, cols_s, block_mask = sorted_payload[:3]
+  pos = 3
+  if mask_next is not None:
+    mask_next_s = sorted_payload[pos]
+    pos += 1
+  else:
+    mask_next_s = None
+  subtile_mask_s = sorted_payload[pos] if subtile_mask is not None else None
+  bounds_start, bounds_end = mask_info_lib.find_bounds(
+      jnp.where(is_active_slot, payload[0], -1)
+  )
+  row_dtype = (
+      (jnp.int16 if num_rows <= np.iinfo(np.int16).max else jnp.int32)
+      if mask_info.active_rows is None
+      else mask_info.active_rows.dtype
+  )
+  col_dtype = (
+      (jnp.int16 if num_cols <= np.iinfo(np.int16).max else jnp.int32)
+      if mask_info.active_cols is None
+      else mask_info.active_cols.dtype
+  )
+  return (
+      mask_info._replace(
+          active_rows=rows_s.astype(row_dtype),
+          active_cols=cols_s.astype(col_dtype),
+          block_mask=block_mask,
+          mask_next=mask_next_s,
+          num_active_blocks=new_num_active,
+      ),
+      bounds_start,
+      bounds_end,
+      subtile_mask_s,
+  )
+
+
 def _splash_attention_forward(
     mask_info: MaskInfo,
     q: jax.Array,
@@ -1410,9 +2085,19 @@ def _splash_attention_forward(
     max_logit_value: jax.Array | None = None,
     save_max_logits: bool = True,
 ) -> base.SplashCustomReturnType:
+  if config.fwd_q_layout is not None:
+    config = dataclasses.replace(config, q_layout=config.fwd_q_layout)
   native_layout = (
       _use_native_layout(
-          config, q, k, v, segment_ids, mask_info, mask_function, is_mqa=is_mqa
+          config,
+          q,
+          k,
+          v,
+          segment_ids,
+          mask_info,
+          mask_function,
+          is_mqa=is_mqa,
+          allow_cauchy_schwarz=True,
       )
       and sinks is None
       and max_logit_value is None
@@ -1421,31 +2106,80 @@ def _splash_attention_forward(
     config = dataclasses.replace(config, compact_stats_output=True)
   num_q_heads, q_seq_len, head_dim_qk = q.shape
   head_dim_v = v.shape[-1]
+  # Sinks initialize L independently of O. Keep their original path, as
+  # well as fixed-shift attention and heads without a spare output lane.
+  pack_rowsum = (
+      config.fwd_pack_rowsum
+      and not config.use_cauchy_schwarz_softmax
+      and not native_layout
+      and config.max_logit_const is None
+      and max_logit_value is None
+      and sinks is None
+      and config.v_layout == QKVLayout.SEQ_MINOR
+      and v.dtype == jnp.bfloat16
+      and head_dim_v < NUM_LANES
+  )
   bq, bkv = config.block_q, config.block_kv
   bkv_compute = config.block_kv_compute
   fuse_reciprocal = config.fuse_reciprocal or not save_residuals
   save_max_logits = save_max_logits or not fuse_reciprocal
-
-  # Dynamically prune disjoint (q_blk, kv_blk) pairs when using FullMask + 1D segment_ids.
-  packed_subtile_mask = False
-  if (
+  kv_seq_len = k.shape[-2]
+  kv_steps = kv_seq_len // bkv
+  can_refine = (
       segment_ids is not None
       and segment_ids.q.ndim == 1
+      and (mask_info.block_mask is None or mask_info.block_mask.ndim == 1)
+  )
+  # Static masks address the original physical windows. Leave them and
+  # nonstandard layouts on their existing paths. The packed start is 12 bits.
+  align_subtiles = (
+      config.fwd_align_subtiles
+      and can_refine
       and mask_info.active_rows is None
       and mask_info.block_mask is None
       and mask_info.partial_mask_blocks is None
       and mask_function is None
-  ):
-    mask_info, bounds_start, bounds_end, packed_subtile_mask = (
-        _prune_full_mask_by_segments(
-            segment_ids.q, segment_ids.kv, bq, bkv, bkv_compute=bkv_compute
+      and pack_rowsum
+      and not is_mqa
+      and k.shape[0] == num_q_heads
+      and config.k_layout == QKVLayout.SEQ_MINOR
+      and bkv in (8 * bkv_compute, 16 * bkv_compute, 32 * bkv_compute)
+      and kv_seq_len // bkv_compute <= 4096
+  )
+  if can_refine:
+    mask_info, bounds_start, bounds_end, subtile_mask = (
+        _refine_mask_info_with_segments(
+            mask_info,
+            segment_ids,
+            q_blocks=q_seq_len // bq,
+            kv_blocks=kv_steps,
+            bq=bq,
+            bkv=bkv,
+            bkv_compute=bkv_compute,
+            keep_empty_rows=sinks is not None or save_residuals,
+            align_subtiles=align_subtiles,
         )
     )
-    # Full tiles (kind == 2) are guaranteed to share a single segment ID across
-    # all Q and KV tokens, so segment masking is only needed on partial tiles.
-    config = dataclasses.replace(config, segment_mask_on_partial_only=True)
   else:
     bounds_start, bounds_end = mask_info_lib.find_bounds(mask_info.active_rows)
+    subtile_mask = None
+
+  if align_subtiles:
+    # Start in compute units [0:12], row boundaries [12:14]. Only the
+    # eight-subtile states fit in [16:32]. Wider DMAs use 1 or 2 words.
+    entry = (
+        to_i32(mask_info.active_cols)
+        | (to_i32(bounds_start) << 12)
+        | (to_i32(bounds_end) << 13)
+    )
+    if bkv == 8 * bkv_compute:
+      entry |= subtile_mask << 16
+      subtile_mask = None
+    mask_info = mask_info._replace(
+        active_cols=entry,
+        block_mask=mask_info.block_mask if bkv == 32 * bkv_compute else None,
+    )
+    bounds_start = bounds_end = None
 
   if is_mqa:
     expected_kv_rank = 2
@@ -1550,6 +2284,8 @@ def _splash_attention_forward(
       if dynamic_grid:
         i = to_i32(rows_ref[grid_idx])
         j = to_i32(cols_ref[grid_idx])
+        if align_subtiles:
+          j = (j & 0xFFF) * bkv_compute
       else:
         i = grid_idx // kv_steps
         j = grid_idx % kv_steps
@@ -1578,6 +2314,10 @@ def _splash_attention_forward(
   q_segment_ids_index_map = unravel(lambda h, i, j: (i, 0))
   kv_segment_ids_index_map = unravel(lambda h, i, j: (0, j))
 
+  def kv_window(size):
+    # Both tiled dimensions must use element indexing for shifted DMA.
+    return pl.Element(size) if align_subtiles else size
+
   # Convert the logical shape from head-minor to sequence-minor.
   in_specs = [
       pl.BlockSpec(
@@ -1585,14 +2325,19 @@ def _splash_attention_forward(
       ),
       pl.BlockSpec(
           from_head_minor(
-              (bkv, head_dim_qk) if is_mqa else (None, bkv, head_dim_qk),
+              (bkv, head_dim_qk)
+              if is_mqa
+              else (None, kv_window(bkv), kv_window(head_dim_qk)),
               k_layout,
           ),
           k_index_map,
       ),
       pl.BlockSpec(
           from_head_minor(
-              (bkv, head_dim_v) if is_mqa else (None, bkv, head_dim_v), v_layout
+              (bkv, head_dim_v)
+              if is_mqa
+              else (None, kv_window(bkv), kv_window(head_dim_v)),
+              v_layout
           ),
           v_index_map,
       ),
@@ -1622,7 +2367,10 @@ def _splash_attention_forward(
     else:
       in_specs += [
           pl.BlockSpec((bq, NUM_LANES), q_segment_ids_index_map),
-          pl.BlockSpec((NUM_SUBLANES, bkv), kv_segment_ids_index_map),
+          pl.BlockSpec(
+              (kv_window(NUM_SUBLANES), kv_window(bkv)),
+              kv_segment_ids_index_map,
+          ),
       ]
       q_segment_ids = jax.lax.broadcast_in_dim(
           segment_ids.q, (q_seq_len, NUM_LANES), (0,)
@@ -1923,12 +2671,18 @@ def _splash_attention_forward(
           (NUM_SUBLANES, bq) if native_layout else (bq, NUM_LANES),
           jnp.float32,
       ),  # m_scratch
-      pltpu.VMEM(
-          (NUM_SUBLANES, bq) if native_layout else (bq, NUM_LANES),
-          jnp.float32,
+      (
+          pltpu.VMEM(
+              (NUM_SUBLANES, bq) if native_layout else (bq, NUM_LANES),
+              jnp.float32,
+          )
+          if not pack_rowsum
+          else None
       ),  # l_scratch
       pltpu.VMEM(
-          (head_dim_v, bq) if native_layout else (bq, head_dim_v),
+          (head_dim_v, bq)
+          if native_layout
+          else (bq, NUM_LANES if pack_rowsum else head_dim_v),
           jnp.float32,
       ),  # o_scratch
   ]
@@ -1954,10 +2708,11 @@ def _splash_attention_forward(
             mask_function=mask_function,
             native_layout=native_layout,
             in_kernel_cs=in_kernel_cs,
-            packed_subtile_mask=packed_subtile_mask,
+            pack_rowsum=pack_rowsum,
+            align_subtiles=align_subtiles,
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=6,
+            num_scalar_prefetch=7,
             in_specs=in_specs,
             out_specs=out_specs,
             grid=grid,
@@ -1984,6 +2739,7 @@ def _splash_attention_forward(
         bounds_start,
         bounds_end,
         mask_info.block_mask,
+        subtile_mask,
         q if q_layout == QKVLayout.HEAD_DIM_MINOR else q.mT,
         k_arranged,
         v if v_layout == QKVLayout.HEAD_DIM_MINOR else v.mT,
@@ -2306,6 +3062,100 @@ def _flash_attention_dq_kernel(
     dq_ref[...] = dq_scratch_ref[...].astype(dq_ref.dtype)
 
 
+def _mxu_pair(left, right, *, transpose=False):
+  """Accumulate two BF16 products in independent FP32 MRBs until K is done."""
+  rows, k = left[0].shape
+  accs = [pltpu.ACC(u)((rows, 256), jnp.float32) for u in (0, 1)]
+
+  def compute(*refs):
+    for start in range(0, k, 256):
+      stage = (start // 256) % 2
+      for unit, rhs in enumerate(right):
+        tile = rhs[:, start:start + 256] if transpose else rhs[start:start + 256]
+        pltpu.matmul_push_rhs(
+            tile, staging_register=stage, mxu_index=unit, transpose=transpose
+        )
+      for ref, lhs in zip(refs, left):
+        pltpu.matmul_acc_lhs(
+            ref, lhs[:, start:start + 256], load_staged_rhs=stage
+        )
+    return tuple(pltpu.matmul_pop(ref) for ref in refs)
+
+  return pl.run_scoped(compute, *accs)
+
+
+def _paired_dkv(p, ds, do, q):
+  """Give dV to MXU0 and dK to MXU1, avoiding duplicate transposed pushes."""
+  right = [jnp.pad(x, ((0, 256 - x.shape[0]), (0, 0))) for x in (do, q)]
+  chunks = [
+      _mxu_pair((p[i:i + 1024], ds[i:i + 1024]), right, transpose=True)
+      for i in range(0, p.shape[0], 1024)
+  ]
+  dv, dk = zip(*chunks)
+  return (
+      jnp.concatenate(dv)[:, :do.shape[0]],
+      jnp.concatenate(dk)[:, :q.shape[0]],
+  )
+
+
+def _explicit_dot(lhs, rhs, dims, mode):
+  """v7x native-layout backward. Each reduction drains its MRBs only once."""
+  if dims == TN_DIM_NUMBERS:
+    lhs = lhs.T
+  narrow = dims == NT_DIM_NUMBERS
+  m, k = lhs.shape
+  n = rhs.shape[0] if narrow else rhs.shape[1]
+  rows = pl.cdiv(m, 16) * 16
+  pad = -k % 256
+  lhs = jnp.pad(lhs, ((0, rows - m), (0, pad)))
+  block = _MXU_ROWS[mode]
+  if narrow:
+    rhs = jnp.pad(rhs, ((0, 256 - n), (0, pad)))
+    # dK/dV have only D output columns. Share the RHS and split M.
+    parts = []
+    for i in range(0, rows, 2 * block):
+      left = jnp.split(lhs[i:i + 2 * block], 2, axis=0)
+      pair = _mxu_pair(left, (rhs, rhs), transpose=True)
+      parts.append(jnp.concatenate(pair, axis=0)[:, :n])
+  else:
+    rhs = jnp.pad(rhs, ((0, pad), (0, 0)))
+    if (
+        mode in ("reuse", "pair") and dims == NN_DIM_NUMBERS
+        and rows > block and rows % block == 0
+    ):
+      # K is the padded head dimension. Keep each Q/dO panel resident
+      # across KV row blocks and drain each pair of ACCs before reuse.
+      def project(col, *refs):
+        for unit in (0, 1):
+          start = col + 256 * unit
+          pltpu.matmul_push_rhs(
+              rhs[:, start:start + 256], staging_register=0, mxu_index=unit
+          )
+        panels = []
+        for i in range(0, rows, block):
+          for ref in refs:
+            pltpu.matmul_acc_lhs(
+                ref, lhs[i:i + block], load_staged_rhs=0 if i == 0 else None
+            )
+          panels.append(jnp.concatenate([pltpu.matmul_pop(r) for r in refs], 1))
+        return jnp.concatenate(panels, axis=0)
+
+      accs = [pltpu.ACC(u)((block, 256), jnp.float32) for u in (0, 1)]
+      return jnp.concatenate([
+          pl.run_scoped(partial(project, j), *accs) for j in range(0, n, 512)
+      ], axis=1)
+    parts = []
+    for i in range(0, rows, block):
+      # QK, dP and transposed dQ have Q output columns. Split N.
+      x = lhs[i:i + block]
+      panels = []
+      for j in range(0, n, 512):
+        right = (rhs[:, j:j + 256], rhs[:, j + 256:j + 512])
+        panels.extend(_mxu_pair((x, x), right))
+      parts.append(jnp.concatenate(panels, axis=1))
+  return jnp.concatenate(parts, axis=0)[:m]
+
+
 def _flash_attention_dkv_kernel(
     # Prefetched inputs
     active_rows_ref,
@@ -2347,6 +3197,9 @@ def _flash_attention_dkv_kernel(
     q_heads_per_kv_head: int,
     config: SplashConfig,
     native_layout: bool = False,
+    packed_schedule: bool = False,
+    final_scale: bool = False,
+    q_group_size: int = 1,
 ):
   del mask_next_ref, active_cols_ref
   HEAD_DIM_MINOR = QKVLayout.HEAD_DIM_MINOR
@@ -2355,13 +3208,17 @@ def _flash_attention_dkv_kernel(
     attn_logits_soft_cap *= LOG2E
 
   if active_rows_ref is not None:
-    assert bounds_start_ref is not None
-    assert bounds_end_ref is not None
     grid_idx = pl.program_id(1)
     q_head = pl.program_id(0)
-    kv_index = active_rows_ref[grid_idx].astype(jnp.int32)
-    should_initialize = bounds_start_ref[grid_idx].astype(jnp.bool_)
-    should_write = bounds_end_ref[grid_idx].astype(jnp.bool_)
+    if packed_schedule:
+      entry = active_rows_ref[grid_idx]
+      kv_index = entry & 0xfff
+      should_initialize = (entry & (1 << 22)) != 0
+      should_write = (entry & (1 << 23)) != 0
+    else:
+      kv_index = active_rows_ref[grid_idx].astype(jnp.int32)
+      should_initialize = bounds_start_ref[grid_idx].astype(jnp.bool_)
+      should_write = bounds_end_ref[grid_idx].astype(jnp.bool_)
   else:
     kv_index, q_head, q_index = (
         pl.program_id(0),
@@ -2380,13 +3237,26 @@ def _flash_attention_dkv_kernel(
           should_write, q_head_index_per_kv_head == q_heads_per_kv_head - 1
       )
 
+  grouped = q_group_size > 1
   skip_subtiles = jnp.int32(0)
-  if block_mask_ref is not None:
-    head_axis = 0 if active_rows_ref is not None else 1
-    kind = _block_mask_value(
-        block_mask_ref, grid_idx, q_head, pl.num_programs(head_axis)
-    )
-    if config.bwd_skip_disjoint_subtiles:
+  if grouped:
+    # One byte of live KV bits per Q block, including zero for inactive Qs.
+    group_bits = block_mask_ref[grid_idx]
+    should_not_mask = False
+    should_run = True
+  elif packed_schedule or block_mask_ref is not None:
+    if packed_schedule:
+      kind = (entry >> 24) & 255
+    else:
+      head_axis = 0 if active_rows_ref is not None else 1
+      kind = _block_mask_value(
+          block_mask_ref, grid_idx, q_head, pl.num_programs(head_axis)
+      )
+    if packed_schedule:
+      # Each bit of the high byte skips one subtile. All set means no-op.
+      skip_subtiles = kind
+      kind = jnp.where(kind == 255, 0, 1)
+    elif config.bwd_skip_disjoint_subtiles:
       skip_subtiles = (kind & 0xFF) >> 2
       kind &= 3
     should_not_mask = kind != 1
@@ -2410,12 +3280,22 @@ def _flash_attention_dkv_kernel(
     dk_scratch_ref[...] = jnp.zeros_like(dk_scratch_ref)
     dv_scratch_ref[...] = jnp.zeros_like(dv_scratch_ref)
 
-  resident_logsumexp = logsumexp_ref[:1, :] if native_layout else None
-  resident_di = di_ref[:1, :] if native_layout else None
+  scale_each_dot = (
+      config.softmax_scale is not None
+      and config.bwd_scale_after_dot
+      and not final_scale
+  )
+  mxu_mode = config.explicit_mxu_mode
+  defer = native_layout and config.bwd_defer_transpose
+  resident_logsumexp = resident_di = None
+  if native_layout and not grouped:
+    resident_logsumexp = logsumexp_ref[:1, :]
+    resident_di = di_ref[:1, :]
 
-  def body(i, _, has_partial_mask=False):
-    slice_k = pl.ds(i * bkv_compute, bkv_compute)
-    q = q_ref[...]
+  def body(i, _, has_partial_mask=False, *, width=1, q_part=0):
+    slice_k = pl.ds(i * bkv_compute, width * bkv_compute)
+    qs = pl.ds(q_part * bq, bq)
+    q = q_ref[:, qs] if grouped else q_ref[...]
     if config.use_base2_exp and config.softmax_scale is None:
       scaled_q = q * LOG2E
     else:
@@ -2428,75 +3308,93 @@ def _flash_attention_dkv_kernel(
 
     k = _load_kv(k_ref, config.k_layout)
     v = _load_kv(v_ref, config.v_layout)
-    logsumexp = resident_logsumexp if native_layout else logsumexp_ref[:1, :]
-    do = do_ref[...]
-    di = resident_di if native_layout else di_ref[:1, :]
+    if grouped:
+      logsumexp = logsumexp_ref[:1, qs]
+      do = do_ref[:, qs]
+      di = di_ref[:1, qs]
+    else:
+      logsumexp = resident_logsumexp if native_layout else logsumexp_ref[:1, :]
+      do = do_ref[...]
+      di = resident_di if native_layout else di_ref[:1, :]
     if native_layout:
       dp_dims = NN_DIM_NUMBERS
     else:
       dp_dims = NT_DIM_NUMBERS
 
-    def compute_dp():
-      return lax.dot_general(
-          v,
-          do,
-          dp_dims,
-          preferred_element_type=jnp.float32,
-      )
+    # Mosaic rejects a mix of high-level and explicit MXU operations in
+    # one program. Route all five backward products through the same path.
+    def dot(lhs, rhs, dims):
+      if mxu_mode is not None:
+        return _explicit_dot(lhs, rhs, dims, mxu_mode)
+      return lax.dot_general(lhs, rhs, dims, preferred_element_type=jnp.float32)
 
     qk_dims = (
         NT_DIM_NUMBERS if config.q_layout == HEAD_DIM_MINOR else NN_DIM_NUMBERS
     )
-    qk_uncapped = lax.dot_general(
-        k, scaled_q, qk_dims, preferred_element_type=jnp.float32
-    )
-    if config.softmax_scale is not None:
-      if config.use_base2_exp and config.combine_log2_scale:
-        qk_uncapped *= jnp.float32(config.softmax_scale * LOG2E)
+    qk_uncapped = dot(k, scaled_q, qk_dims)
+    if packed_schedule and native_layout and config.bwd_fold_scale:
+      q_ids = q_segment_ids_ref[:1, qs] if grouped else q_segment_ids_ref[:1, :]
+      k_ids = kv_segment_ids_ref[:1, slice_k].T
+      # Keep the finite mask for unsafe live rows. Empty rows must have
+      # zero probability even when their IDs match. Select before subtracting
+      # LSE to avoid a second per-score predicate on the grouped path.
+      live = logsumexp != -jnp.inf
+      scaled = qk_uncapped * jnp.float32(config.softmax_scale * LOG2E)
+      if grouped:
+        scores = jnp.where(q_ids == k_ids, scaled, mask_value)
+        p = jnp.exp2(scores - jnp.where(live, logsumexp, jnp.inf))
       else:
-        qk_uncapped *= jnp.float32(config.softmax_scale)
-        if config.use_base2_exp:
-          qk_uncapped *= jnp.float32(LOG2E)
-    qk = _apply_mask_and_soft_cap(
-        qk_uncapped,
-        mask_value,
-        mask_ref,
-        q_sequence_ref,
-        q_segment_ids_ref
-        if (not config.segment_mask_on_partial_only or has_partial_mask)
-        else None,
-        kv_segment_ids_ref
-        if (not config.segment_mask_on_partial_only or has_partial_mask)
-        else None,
-        attn_logits_soft_cap=attn_logits_soft_cap,
-        k_slice=slice_k,
-        k_offset=kv_index * bkv + i * bkv_compute,
-        bq=bq,
-        k_in_lanes=False,
-        mask_function=mask_function,
-        has_partial_mask=has_partial_mask,
-        kv_segment_ids_seq_minor=native_layout,
-    )
-    exp = jnp.exp2 if config.use_base2_exp else jnp.exp
-    # A backward tile can mix empty and nonempty forward rows. Empty rows
-    # have logsumexp=-inf and must contribute zero probability and gradients.
-    p = exp(jnp.where(logsumexp == -jnp.inf, -jnp.inf, qk - logsumexp))
+        shifted = scaled - logsumexp
+        masked = jnp.where(live, mask_value - logsumexp, -jnp.inf)
+        p = jnp.exp2(jnp.where((q_ids == k_ids) & live, shifted, masked))
+    else:
+      if config.softmax_scale is not None:
+        if config.use_base2_exp and config.combine_log2_scale:
+          qk_uncapped *= jnp.float32(config.softmax_scale * LOG2E)
+        else:
+          qk_uncapped *= jnp.float32(config.softmax_scale)
+          if config.use_base2_exp:
+            qk_uncapped *= jnp.float32(LOG2E)
+      qk = _apply_mask_and_soft_cap(
+          qk_uncapped,
+          mask_value,
+          mask_ref,
+          q_sequence_ref,
+          q_segment_ids_ref
+          if (not config.segment_mask_on_partial_only or has_partial_mask)
+          else None,
+          kv_segment_ids_ref
+          if (not config.segment_mask_on_partial_only or has_partial_mask)
+          else None,
+          attn_logits_soft_cap=attn_logits_soft_cap,
+          k_slice=slice_k,
+          k_offset=kv_index * bkv + i * bkv_compute,
+          bq=bq,
+          k_in_lanes=False,
+          mask_function=mask_function,
+          has_partial_mask=has_partial_mask,
+          kv_segment_ids_seq_minor=native_layout,
+      )
+      exp = jnp.exp2 if config.use_base2_exp else jnp.exp
+      # A backward tile can mix empty and nonempty forward rows. Empty rows
+      # have logsumexp=-inf and must contribute zero probability and gradients.
+      p = exp(jnp.where(logsumexp == -jnp.inf, -jnp.inf, qk - logsumexp))
     p_bf16 = p.astype(do.dtype)
 
-    dv = lax.dot_general(
-        p_bf16, do,
-        NT_DIM_NUMBERS if native_layout else NN_DIM_NUMBERS,
-        preferred_element_type=jnp.float32,
-    )
-    scratch_ref = dv_scratch_ref
-    if native_layout:
-      dv = dv.astype(dv_scratch_ref.dtype) + scratch_ref[:, slice_k].T
-      scratch_ref[:, slice_k] = dv.T
-    else:
-      dv = dv.astype(dv_scratch_ref.dtype) + scratch_ref[slice_k, :]
-      scratch_ref[slice_k, :] = dv
+    def update_dv(dv):
+      scratch_ref = dv_scratch_ref
+      if native_layout and not defer:
+        dv = dv.astype(dv_scratch_ref.dtype) + scratch_ref[:, slice_k].T
+        scratch_ref[:, slice_k] = dv.T
+      else:
+        dv = dv.astype(dv_scratch_ref.dtype) + scratch_ref[slice_k, :]
+        scratch_ref[slice_k, :] = dv
 
-    dp = compute_dp()
+    if mxu_mode != "pair":
+      dv_dims = NT_DIM_NUMBERS if native_layout else NN_DIM_NUMBERS
+      update_dv(dot(p_bf16, do, dv_dims))
+
+    dp = dot(v, do, dp_dims)
     ds = (dp - di) * p
     if attn_logits_soft_cap is not None:
       normalized = qk_uncapped / attn_logits_soft_cap
@@ -2511,16 +3409,15 @@ def _flash_attention_dkv_kernel(
           if config.q_layout == HEAD_DIM_MINOR
           else NT_DIM_NUMBERS
       )
-      dk = lax.dot_general(
-          ds.astype(do.dtype),
-          q,
-          dk_dims,
-          preferred_element_type=jnp.float32,
-      )
-      if config.softmax_scale is not None and config.bwd_scale_after_dot:
+      if mxu_mode == "pair":
+        dv, dk = _paired_dkv(p_bf16, ds.astype(do.dtype), do, q)
+        update_dv(dv)
+      else:
+        dk = dot(ds.astype(do.dtype), q, dk_dims)
+      if scale_each_dot:
         dk *= jnp.float32(config.softmax_scale)
       scratch_ref = dk_scratch_ref
-      if native_layout:
+      if native_layout and not defer:
         dk = dk.astype(dk_scratch_ref.dtype) + scratch_ref[:, slice_k].T
         scratch_ref[:, slice_k] = dk.T
       else:
@@ -2531,11 +3428,7 @@ def _flash_attention_dkv_kernel(
       compute_dk()
     if dq_scratch_ref is not None or dq_ref is not None:
       if native_layout:
-        dq_dims = TN_DIM_NUMBERS
-        dq_transposed = lax.dot_general(
-            k, ds.astype(k.dtype), dq_dims,
-            preferred_element_type=jnp.float32,
-        )
+        dq_transposed = dot(k, ds.astype(k.dtype), TN_DIM_NUMBERS)
         # Sequence-minor scratch cancels this logical-output transpose.
         dq = dq_transposed.T
       else:
@@ -2547,9 +3440,13 @@ def _flash_attention_dkv_kernel(
             NN_DIM_NUMBERS,
             preferred_element_type=jnp.float32,
         )
-      if config.softmax_scale is not None and config.bwd_scale_after_dot:
+      if scale_each_dot:
         dq *= jnp.float32(config.softmax_scale)
-      if dq_scratch_ref is not None:
+      if grouped:
+        # dQ is a sequence-minor FP32 output tile, seeded from the alias
+        # below. Never overwrite a neighbour which belongs to the same DMA.
+        dq_ref[:, qs] += dq.T
+      elif dq_scratch_ref is not None:
         # Compute block size != memory block size
         scratch_update = dq.T if native_layout else dq
         dq_scratch_ref[...] += scratch_update
@@ -2577,13 +3474,56 @@ def _flash_attention_dkv_kernel(
     if (
         config.bwd_skip_disjoint_subtiles
         and has_partial_mask
-        and 1 < num_iters <= 6
+        and 1 < num_iters <= (8 if packed_schedule else 6)
         and mask_ref is None
         and mask_function is None
         and mask_value == base.DEFAULT_MASK_VALUE
     ):
-      lse = logsumexp_ref[:1, :]
-      zero_probability = jnp.all((lse == -jnp.inf) | (lse >= mask_value / 2))
+      if packed_schedule:
+        # The schedule already checked LSE across every head and vmap lane.
+        zero_probability = True
+      else:
+        lse = logsumexp_ref[:1, :]
+        zero_probability = jnp.all((lse == -jnp.inf) | (lse >= mask_value / 2))
+
+      if packed_schedule and native_layout and config.bwd_coalesce_subtiles:
+        # Consume the same skip bits as masked_subtile. The rolled loop keeps
+        # one copy of each dot shape in IMEM, regardless of the KV block size.
+        def step(bits):
+          # v7x has scalar CLZ. Find the lowest live bit so gaps cost no
+          # loop iterations and dQ is still accumulated in ascending order.
+          pos = 31 - lax.clz(bits & -bits)
+          q_part, i = (pos >> 3, pos & 7) if grouped else (0, pos)
+          flags = bits >> pos
+          # Even contiguous set bits cannot form a dot across two queries.
+          if num_iters >= 4:
+            four = (flags & 15) == 15
+            if grouped:
+              four &= i <= 4
+
+            @pl.when(four)
+            def _():
+              compute(i, None, width=4, q_part=q_part)
+          else:
+            four = jnp.bool_(False)
+          two = ~four & ((flags & 3) == 3)
+          if grouped:
+            two &= i <= 6
+
+          @pl.when(two)
+          def _():
+            compute(i, None, width=2, q_part=q_part)
+
+          @pl.when(~(four | two))
+          def _():
+            compute(i, None, q_part=q_part)
+
+          consumed = jnp.where(four, 15, jnp.where(two, 3, 1))
+          return bits & ~(consumed << pos)
+
+        live = group_bits if grouped else ~skip_subtiles & ((1 << num_iters) - 1)
+        lax.while_loop(lambda bits: bits != 0, step, live)
+        return
 
       def masked_subtile(i, unused):
         disjoint = ((skip_subtiles >> i) & 1) != 0
@@ -2597,9 +3537,12 @@ def _flash_attention_dkv_kernel(
       loop = compute
     lax.fori_loop(0, num_iters, loop, None, unroll=config.bwd_kv_unroll)
 
-  @pl.when(jnp.logical_and(should_not_mask, should_run))
-  def _():
-    run_inner_loop(False)
+  # Internally packed tiles are either partial or empty.
+  if not packed_schedule:
+
+    @pl.when(jnp.logical_and(should_not_mask, should_run))
+    def _():
+      run_inner_loop(False)
 
   @pl.when(jnp.logical_and(_not(should_not_mask), should_run))
   def _():
@@ -2611,13 +3554,18 @@ def _flash_attention_dkv_kernel(
     else:
       dq_ref[...] = dq_scratch_ref[...].astype(dq_ref.dtype)
 
-  if dk_alias is None:
-    assert dv_alias is None
+  if dk_alias is None or q_heads_per_kv_head == 1:
+    # With zero-filled MHA aliases only the visited rows need a store.
 
     @pl.when(should_write)
     def _():
-      dk_ref[...] = dk_scratch_ref[...].astype(dk_ref.dtype)
-      dv_ref[...] = dv_scratch_ref[...].astype(dv_ref.dtype)
+      dk_out = dk_scratch_ref[...]
+      if final_scale:
+        dk_out *= jnp.float32(config.softmax_scale)
+      dk_out = dk_out.astype(dk_ref.dtype)
+      dv_out = dv_scratch_ref[...].astype(dv_ref.dtype)
+      dk_ref[...] = dk_out.T if defer else dk_out
+      dv_ref[...] = dv_out.T if defer else dv_out
 
   else:
     q_head = pl.program_id(0)
@@ -2632,6 +3580,131 @@ def _flash_attention_dkv_kernel(
     def _():
       dk_ref[...] = dk_alias[...] + dk_scratch_ref[...].astype(dk_ref.dtype)
       dv_ref[...] = dv_alias[...] + dv_scratch_ref[...].astype(dv_ref.dtype)
+
+
+def _can_pack_dkv(nq, nk):
+  # A compact dKV grid entry is one int32:
+  #   bits [0:12]   KV block index (up to 4096 blocks)
+  #   bits [12:14]  dQ slot within the retained-row rotation
+  #   bits [14:22]  Q block index (up to 256 blocks)
+  #   bits [22:24]  initialize/write flags for this KV row
+  #   bits [24:32]  eight skip flags (grouped live bits use a separate word)
+  # Counts are inclusive at the limit because indices start at zero.
+  return nk <= 4096 and nq <= 256
+
+
+def _segment_dkv_schedule(
+    mask_info: MaskInfo,
+    segment_ids: base.SegmentIds,
+    logsumexp: jax.Array,
+    *,
+    bq: int,
+    bkv: int,
+    bkv_compute: int,
+    skip_subtiles: bool,
+    compact_rows: bool = False,
+    q_group_size: int = 1,
+) -> MaskInfo:
+  """Build a KV-major schedule for full attention with shared segment IDs.
+
+  By default a zero-kind program clears each empty KV row. With compact
+  rows the caller aliases zero-filled dK/dV. Encode the dense rank of each
+  retained row modulo three alongside its Q index, so two visits to a dQ
+  slot are still separated by at least three programs after compression.
+  The low two bits encode the block kind. The next six are disjoint flags.
+  A temporary int16 holds up to eight flags for packable compact grids.
+  Grouped programs instead store live bits in a separate int32, one byte
+  per Q block. The column index then addresses a group of adjacent blocks.
+  """
+  nq = segment_ids.q.size // bq
+  nk = segment_ids.kv.size // bkv
+  n = bkv // bkv_compute
+  encode = skip_subtiles and 1 < n <= (
+      8 if compact_rows and _can_pack_dkv(nq, nk) else 6
+  )
+  steps = n if encode else 1
+  if compact_rows:
+    # Per-sign ranges avoid building a bitmap for every KV token. Holes in
+    # the ranges can only add tiles. The kernel still checks IDs exactly.
+    def ranges(ids, blocks):
+      ids = ids.reshape(blocks, -1)
+      limits = jnp.iinfo(ids.dtype)
+      return (
+          jnp.min(jnp.where(ids > 0, ids, limits.max), axis=1),
+          jnp.max(ids, axis=1),
+          jnp.min(ids, axis=1),
+          jnp.max(jnp.where(ids < 0, ids, limits.min), axis=1),
+          jnp.any(ids == 0, axis=1),
+      )
+
+    qlo, qhi, qneg_lo, qneg_hi, qzero = ranges(segment_ids.q, nq)
+    klo, khi, kneg_lo, kneg_hi, kzero = ranges(segment_ids.kv, nk * steps)
+    overlap = _unvmap_any_p.bind(
+        ((qlo[:, None] <= khi) & (klo <= qhi[:, None]))
+        | ((qneg_lo[:, None] <= kneg_hi) & (kneg_lo <= qneg_hi[:, None]))
+        | (qzero[:, None] & kzero)
+    )
+  else:
+    overlap = _segment_block_overlap(
+        segment_ids,
+        q_blocks=nq,
+        kv_blocks=nk * steps,
+        bq=bq,
+        bkv=bkv // steps,
+    )
+  overlap = overlap.reshape(nq, nk, steps)
+  # Apply the same probability guard as the in-kernel skip. An unsafe row
+  # in any head or vmap lane must retain every KV tile and exact masking.
+  safe = (logsumexp == -jnp.inf) | (logsumexp >= base.DEFAULT_MASK_VALUE / 2)
+  safe = _unvmap_all_p.bind(jnp.all(safe.reshape(-1, nq, bq), axis=(0, 2)))
+  overlap = overlap | ~safe[:, None, None]
+  active = jnp.any(overlap, axis=2).T
+  kind = active.astype(jnp.int32)
+  if q_group_size > 1:
+    assert encode and compact_rows and nq % q_group_size == 0
+    nq //= q_group_size
+    # The reduction never combines masks of different queries. In particular
+    # bit 31 can be set, so test activity with != 0 rather than > 0.
+    bits = 1 << jnp.arange(n, dtype=jnp.int32)
+    live = jnp.sum(jnp.where(overlap, bits, 0), axis=2).T
+    shifts = 8 * jnp.arange(q_group_size, dtype=jnp.int32)
+    kind = jnp.sum(live.reshape(nk, nq, q_group_size) << shifts, axis=2)
+    active = kind != 0
+  elif encode:
+    bits = 1 << (2 + jnp.arange(n, dtype=jnp.int32))
+    skip = jnp.sum(jnp.where(overlap, 0, bits), axis=2).T
+    kind = jnp.where(active, kind | skip, 0)
+
+  # Keep the original KV-major order. Invalid slots sort after every tile
+  # and carry a distinct row sentinel for find_bounds on the last live row.
+  if compact_rows:
+    keep = active
+    # Keep a single noop for an entirely empty grid.
+    keep = keep.at[0, 0].set(keep[0, 0] | ~jnp.any(keep))
+  else:
+    keep = active.at[:, 0].set(active[:, 0] | ~jnp.any(active, axis=1))
+  idx = jnp.arange(nk * nq, dtype=jnp.int32)
+  order, kind = lax.sort_key_val(
+      jnp.where(keep.ravel(), idx, nk * nq), kind.ravel(), is_stable=False
+  )
+  rows, cols = jnp.divmod(order, nq)
+  if compact_rows:
+    first = (rows != jnp.roll(rows, 1)).at[0].set(True)
+    slot = (jnp.cumsum(first, dtype=jnp.int32) - 1) % 3
+    cols = cols * 4 + slot
+
+  def indices(x, size):
+    return x.astype(jnp.int16 if size <= np.iinfo(np.int16).max else jnp.int32)
+
+  return mask_info._replace(
+      active_rows=indices(jnp.where(rows < nk, rows, -1), nk),
+      active_cols=indices(cols, 4 * nq if compact_rows else nq),
+      block_mask=(
+          kind if q_group_size > 1
+          else kind.astype(jnp.int16 if encode and n > 6 else jnp.int8)
+      ),
+      num_active_blocks=jnp.sum(keep, dtype=jnp.int32).reshape(1),
+  )
 
 
 def _splash_attention_bwd_dkv(
@@ -2654,19 +3727,9 @@ def _splash_attention_bwd_dkv(
     dkv_mask_sparsity: float,
     fp32_partials: bool = False,
 ):
-  native_layout = (
-      _use_native_layout(
-          config, q, k, v, segment_ids, mask_info, mask_function, is_mqa=is_mqa
-      )
-      and bkv > bkv_compute
-      and do.dtype == q.dtype
-  )
   num_q_heads, q_seq_len, head_dim_qk = q.shape
   kv_seq_len, head_dim_v = v.shape[-2:]
   num_kv_heads = 1 if is_mqa else k.shape[0]
-  dynamic_grid = mask_info.active_rows is not None
-
-  bounds_start, bounds_end = mask_info_lib.find_bounds(mask_info.active_rows)
   if bq > q_seq_len:
     raise ValueError(f"{bq=} should not be greater than {q_seq_len=}")
   if bkv > kv_seq_len:
@@ -2691,13 +3754,110 @@ def _splash_attention_bwd_dkv(
   kv_steps = kv_seq_len // bkv
   q_steps = q_seq_len // bq
   q_heads_per_kv_head = num_q_heads // num_kv_heads
+  segment_schedule = (
+      config.bwd_segment_schedule
+      and not is_mqa
+      and num_q_heads == num_kv_heads
+      and segment_ids is not None
+      and segment_ids.q.ndim == segment_ids.kv.ndim == 1
+      and mask_info.active_rows is None
+      and mask_info.block_mask is None
+      and mask_info.partial_mask_blocks is None
+      and mask_function is None
+      and mask_value == base.DEFAULT_MASK_VALUE
+      and q_seq_len % bq == 0
+      and kv_seq_len % bkv == 0
+  )
+  native_layout = (
+      _use_native_layout(
+          config,
+          q,
+          k,
+          v,
+          segment_ids,
+          mask_info,
+          mask_function,
+          is_mqa=is_mqa,
+          segmented_backward=segment_schedule,
+      )
+      and (bkv > bkv_compute or segment_schedule)
+      and do.dtype == q.dtype
+  )
+  if config.enable_explicit_mxu and (
+      not native_layout or config.interpret
+      or bq % 512 or bkv_compute % 256 or max(head_dim_qk, head_dim_v) > 256
+  ):
+    raise ValueError(
+        "Explicit MXU requires native BF16 on TPU, block_q_dkv % 512 == 0, "
+        "block_kv_dkv_compute % 256 == 0 and head dimensions <= 256"
+    )
+  compact_rows = segment_schedule and config.bwd_compact_rows
+  packed_schedule = compact_rows and _can_pack_dkv(q_steps, kv_steps)
+  q_group_size = 1
+  if (
+      packed_schedule and native_layout and config.bwd_fold_scale
+      and config.bwd_coalesce_subtiles and config.bwd_skip_disjoint_subtiles
+      and 1 < bkv // bkv_compute <= 8
+      and q_steps % config.bwd_q_group_size == 0
+  ):
+    q_group_size = config.bwd_q_group_size
+  sort_segments = segment_schedule and config.bwd_sort_segments
+  if sort_segments:
+    # FullMask is invariant to separate Q/KV permutations. Di and LSE are
+    # per query. Keep the saved residuals in their original order for sinks.
+    qi = jnp.argsort(segment_ids.q)
+    ki = jnp.argsort(segment_ids.kv)
+    q, do = q[:, qi], do[:, qi]
+    logsumexp, di = logsumexp[:, qi], di[:, qi]
+    k, v = k[:, ki], v[:, ki]
+    segment_ids = SegmentIds(segment_ids.q[qi], segment_ids.kv[ki])
+  if segment_schedule:
+    mask_info = _segment_dkv_schedule(
+        mask_info,
+        segment_ids,
+        logsumexp,
+        bq=bq,
+        bkv=bkv,
+        bkv_compute=bkv_compute,
+        skip_subtiles=config.bwd_skip_disjoint_subtiles,
+        compact_rows=compact_rows,
+        q_group_size=q_group_size,
+    )
+  dynamic_grid = mask_info.active_rows is not None
+  bounds_start, bounds_end = mask_info_lib.find_bounds(mask_info.active_rows)
+  # One scalar load per grid entry for the common long-sequence geometries.
+  # Pack KV[0:12], Q + slot[12:22], start/end[22:24], mask[24:32].
+  if packed_schedule:
+    if q_group_size > 1:
+      mask_bits = 0  # The separate block_mask contains all live bits.
+    else:
+      kinds = to_i32(mask_info.block_mask)
+      # Strip the two kind bits and undo sign extension before packing.
+      bits = 0x3FF if mask_info.block_mask.dtype == jnp.int16 else 0xFF
+      skip = (kinds & bits) >> 2
+      mask_bits = jnp.where(kinds == 0, 255, skip)
+    entry = (
+        (to_i32(mask_info.active_rows) & 0xFFF)
+        | (to_i32(mask_info.active_cols) << 12)
+        | (bounds_start << 22)
+        | (bounds_end << 23)
+        | (mask_bits << 24)
+    )
+    mask_info = mask_info._replace(
+        active_rows=entry, active_cols=None,
+        block_mask=mask_info.block_mask if q_group_size > 1 else None,
+    )
+    bounds_start = bounds_end = None
   if dynamic_grid:
 
     def unravel(f):
       def index_map(h, grid_idx, rows_ref, cols_ref, *_):
+        if packed_schedule:
+          entry = rows_ref[grid_idx]
+          return f(h, (entry >> 14) & 255, entry & 0xfff)
         j = to_i32(rows_ref[grid_idx])
         i = to_i32(cols_ref[grid_idx])
-        return f(h, i, j)
+        return f(h, i >> 2 if compact_rows else i, j)
 
       return index_map
 
@@ -2735,11 +3895,13 @@ def _splash_attention_bwd_dkv(
   k_index_map = unravel(create_kv_index_map(config.k_layout))
   v_index_map = unravel(create_kv_index_map(config.v_layout))
 
+  # Group only the transfer window, not the dot or the pruning granularity.
+  q_window = bq * q_group_size
   q_spec = pl.BlockSpec(
-      from_head_minor((None, bq, head_dim_qk), config.q_layout), q_index_map
+      from_head_minor((None, q_window, head_dim_qk), config.q_layout), q_index_map
   )
 
-  o_spec = pl.BlockSpec((None, bq, head_dim_v), o_index_map)
+  o_spec = pl.BlockSpec((None, q_window, head_dim_v), o_index_map)
   k_spec = pl.BlockSpec(
       from_head_minor(
           (bkv, head_dim_qk) if is_mqa else (None, bkv, head_dim_qk),
@@ -2791,12 +3953,12 @@ def _splash_attention_bwd_dkv(
       ),
       dkv_index_map,
   )
-  mask_spec = pl.BlockSpec((None, bkv, bq), mask_index_map)
+  mask_spec = pl.BlockSpec((None, bkv, q_window), mask_index_map)
 
   q_segment_ids_index_map = unravel(lambda h, i, j: (0, i))
   if segment_ids is not None and segment_ids.q.ndim == 2:
     q_segment_spec, q_segment_ids = _group_segment_spec(
-        segment_ids.q, num_q_heads, bq, True,
+        segment_ids.q, num_q_heads, q_window, True,
         1 if native_layout else NUM_SUBLANES, 0, unravel,
     )
     kv_segment_spec, kv_segment_ids = _group_segment_spec(
@@ -2808,7 +3970,7 @@ def _splash_attention_bwd_dkv(
     if native_layout:
       # MaskInfo already fixes the DMA tiles; only physical buffer layouts
       # change here, not the visited blocks or segment equality semantics.
-      q_segment_spec = pl.BlockSpec((1, bq), q_segment_ids_index_map)
+      q_segment_spec = pl.BlockSpec((1, q_window), q_segment_ids_index_map)
       kv_segment_spec = pl.BlockSpec(
           (1, bkv), unravel(lambda h, i, j: (0, j))
       )
@@ -2816,7 +3978,7 @@ def _splash_attention_bwd_dkv(
       kv_segment_ids = segment_ids.kv[None, :]
     else:
       q_segment_spec = pl.BlockSpec(
-          (NUM_SUBLANES, bq), q_segment_ids_index_map
+          (NUM_SUBLANES, q_window), q_segment_ids_index_map
       )
       kv_segment_spec = pl.BlockSpec(
           (bkv, NUM_LANES), kv_segment_ids_index_map
@@ -2833,7 +3995,7 @@ def _splash_attention_bwd_dkv(
 
   if native_layout:
     do_spec = pl.BlockSpec(
-        (None, head_dim_v, bq), unravel(lambda h, i, j: (h, 0, i))
+        (None, head_dim_v, q_window), unravel(lambda h, i, j: (h, 0, i))
     )
   else:
     do_spec = o_spec
@@ -2844,12 +4006,12 @@ def _splash_attention_bwd_dkv(
   # TODO: Remove the sublane expansion once Mosaic has all retilings
   logsumexp_shape = (num_q_heads, NUM_SUBLANES, q_seq_len)
   logsumexp = jnp.broadcast_to(jnp.expand_dims(logsumexp, -2), logsumexp_shape)
-  logsumexp_spec = pl.BlockSpec((None, NUM_SUBLANES, bq), logsumexp_index_map)
+  logsumexp_spec = pl.BlockSpec((None, NUM_SUBLANES, q_window), logsumexp_index_map)
   assert logsumexp.ndim == len(logsumexp_spec.block_shape)
 
   # TODO: Remove the sublane expansion once Mosaic has all retilings
   di = jnp.broadcast_to(jnp.expand_dims(di, -2), logsumexp_shape)
-  di_spec = pl.BlockSpec((None, NUM_SUBLANES, bq), logsumexp_index_map)
+  di_spec = pl.BlockSpec((None, NUM_SUBLANES, q_window), logsumexp_index_map)
   assert di.ndim == len(di_spec.block_shape)
 
   in_specs = [
@@ -2868,7 +4030,7 @@ def _splash_attention_bwd_dkv(
     in_specs.append(None)
 
   if mask_info.q_sequence is not None:
-    in_specs.append(pl.BlockSpec((NUM_SUBLANES, bq), q_segment_ids_index_map))
+    in_specs.append(pl.BlockSpec((NUM_SUBLANES, q_window), q_segment_ids_index_map))
     q_sequence = jax.lax.broadcast_in_dim(
         mask_info.q_sequence, (NUM_SUBLANES, q_seq_len), (1,)
     )
@@ -2876,7 +4038,7 @@ def _splash_attention_bwd_dkv(
     q_sequence = None
     in_specs.append(None)
 
-  dq_reduction_steps = config.dq_reduction_steps
+  dq_reduction_steps = 3 if segment_schedule else config.dq_reduction_steps
   if not dynamic_grid and kv_steps <= 3 and dq_reduction_steps == 3:
     dq_reduction_steps = None
 
@@ -2885,15 +4047,25 @@ def _splash_attention_bwd_dkv(
       QKVLayout.SEQ_MINOR if native_layout
       else QKVLayout.HEAD_DIM_MINOR
   )
-  dq_block_shape = (None, None, *from_head_minor((bq, head_dim_qk), dq_layout))
+  dq_block_shape = (None, None, *from_head_minor((q_window, head_dim_qk), dq_layout))
   dq_output_shape = from_head_minor(q.shape, dq_layout)
   if dq_reduction_steps == 3:
     dq_index_map = unravel(
         lambda h, i, j: from_head_minor((j % 3, h, i, 0), dq_layout)
     )
+    if compact_rows:
+
+      def dq_index_map(h, grid_idx, rows_ref, cols_ref, *_):
+        col = (
+            (rows_ref[grid_idx] >> 12) & 1023
+            if packed_schedule
+            else to_i32(cols_ref[grid_idx])
+        )
+        return from_head_minor((col & 3, h, col >> 2, 0), dq_layout)
+
     dq_spec = pl.BlockSpec(dq_block_shape, dq_index_map)
     dq_alias_spec = dq_spec
-    dq_dtype = jnp.float32 if fp32_partials else q.dtype
+    dq_dtype = jnp.float32 if fp32_partials or segment_schedule else q.dtype
     dq_shape = jax.ShapeDtypeStruct((3, *dq_output_shape), dq_dtype)
     dq = jnp.zeros_like(dq_shape)
   else:
@@ -2907,7 +4079,7 @@ def _splash_attention_bwd_dkv(
 
   in_specs += [dq_alias_spec]
 
-  if bkv == bkv_compute:
+  if q_group_size > 1 or (bkv == bkv_compute and not native_layout):
     dq_scratch = None
   else:
     dq_scratch = pltpu.VMEM(
@@ -2919,7 +4091,13 @@ def _splash_attention_bwd_dkv(
         jnp.float32,
     )
 
-  if dynamic_grid and q_heads_per_kv_head != 1:
+  if compact_rows:
+    dk_type = jnp.float32 if fp32_partials else k.dtype
+    dv_type = jnp.float32 if fp32_partials else v.dtype
+    dk = jnp.zeros(k.mT.shape if native_layout else k.shape, dk_type)
+    dv = jnp.zeros(v.mT.shape if native_layout else v.shape, dv_type)
+    in_specs += [dk_spec, dv_spec]
+  elif dynamic_grid and q_heads_per_kv_head != 1:
     # in/out aliasing to accumulate within kv groups.
     in_specs += [dk_spec, dv_spec]
     dk = lax.empty(k.shape, dtype=jnp.float32)
@@ -2941,6 +4119,12 @@ def _splash_attention_bwd_dkv(
   ]
   out_specs = [dq_spec, dk_spec, dv_spec]
 
+  final_scale = (
+      packed_schedule
+      and native_layout
+      and config.bwd_scale_after_dot
+      and config.bwd_fold_scale
+  )
   kernel = functools.partial(
       _flash_attention_dkv_kernel,
       mask_value=mask_value,
@@ -2952,6 +4136,9 @@ def _splash_attention_bwd_dkv(
       mask_function=mask_function,
       q_heads_per_kv_head=q_heads_per_kv_head,
       native_layout=native_layout,
+      packed_schedule=packed_schedule,
+      final_scale=final_scale,
+      q_group_size=q_group_size,
   )
 
   kernel_name = get_kernel_name(
@@ -2964,6 +4151,7 @@ def _splash_attention_bwd_dkv(
       "xprof_metadata": json.dumps(
           dict(
               block_q_dkv=bq,
+              bwd_q_group_size=q_group_size,
               block_kv_dkv=bkv,
               block_kv_dkv_compute=bkv_compute,
               q_layout=config.q_layout,
@@ -3004,8 +4192,11 @@ def _splash_attention_bwd_dkv(
       False,  # k
       False,  # v
       # Group-indexed ID loads cannot always be dematerialized by input fusion.
-      segment_ids is None or segment_ids.q.ndim == 1,  # q_segment_ids
-      segment_ids is None or segment_ids.kv.ndim == 1,  # kv_segment_ids
+      q_group_size == 1 and (segment_ids is None or segment_ids.q.ndim == 1),
+      # The coalescing loop indexes KV IDs with a variable increment. LLO
+      # cannot rematerialize this buffer for all block sizes (e.g. 5 x 128).
+      (segment_ids is None or segment_ids.kv.ndim == 1)
+      and not (packed_schedule and native_layout and config.bwd_coalesce_subtiles),
       False,  # logsumexp
       False,  # do
       False,  # di
@@ -3015,7 +4206,7 @@ def _splash_attention_bwd_dkv(
   num_args = sum(1 for x in args if x is not None)
   input_output_aliases = {}
   if dq_reduction_steps == 3:
-    if dynamic_grid and q_heads_per_kv_head != 1:
+    if compact_rows or (dynamic_grid and q_heads_per_kv_head != 1):
       input_output_aliases = {num_args: 0, num_args + 1: 1, num_args + 2: 2}
     else:
       input_output_aliases = {num_args: 0}
@@ -3027,7 +4218,7 @@ def _splash_attention_bwd_dkv(
       pltpu.VMEM(
           (
               (head_dim_qk, bkv)
-              if native_layout
+              if native_layout and not config.bwd_defer_transpose
               else (bkv, head_dim_qk)
           ),
           jnp.float32,
@@ -3035,7 +4226,7 @@ def _splash_attention_bwd_dkv(
       pltpu.VMEM(
           (
               (head_dim_v, bkv)
-              if native_layout
+              if native_layout and not config.bwd_defer_transpose
               else (bkv, head_dim_v)
           ),
           jnp.float32,
@@ -3165,6 +4356,8 @@ def _splash_attention_bwd_dkv(
     )(*args, dq, dk, dv)
   with jax.named_scope("splash_bwd_epilogue"):
     dq = dq_unreduced.sum(axis=0)
+    if final_scale:
+      dq *= jnp.float32(config.softmax_scale)
     dq = dq.astype(q.dtype)
     if native_layout:
       dq = dq.mT
@@ -3173,6 +4366,9 @@ def _splash_attention_bwd_dkv(
     if not fp32_partials:
       dk = dk.astype(k.dtype)
       dv = dv.astype(v.dtype)
+    if sort_segments:
+      iq, ik = jnp.argsort(qi), jnp.argsort(ki)
+      dq, dk, dv = dq[:, iq], dk[:, ik], dv[:, ik]
   return dq, dk, dv
 
 
