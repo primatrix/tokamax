@@ -29,6 +29,9 @@ from jax import lax
 from jax import tree_util
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+import jax.extend
+import jax.interpreters.batching
+import jax.interpreters.mlir
 import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.experimental.tpu.splash_attention import base
@@ -261,6 +264,11 @@ class SplashConfig:
   fwd_align_subtiles: bool = False
   # Unroll short live runs and peel masked boundaries of aligned windows.
   fwd_coalesce_subtiles: bool = False
+  # Decouple softmax exp2 from online max(logits) using mean-centered K and a
+  # per-head Cauchy-Schwarz upper bound, with runtime fallback to exact online
+  # softmax when the bound exceeds cauchy_schwarz_max_bound.
+  use_cauchy_schwarz_softmax: bool = False
+  cauchy_schwarz_max_bound: float = 75.0
 
   def __post_init__(self):
     if self.bwd_mxu != "auto" and self.bwd_mxu not in _MXU_ROWS:
@@ -279,6 +287,15 @@ class SplashConfig:
       )
     if not self.use_fused_bwd_kernel:
       raise ValueError("Only the fused bwd kernel is supported.")
+    if self.cauchy_schwarz_max_bound <= 0:
+      raise ValueError(
+          "cauchy_schwarz_max_bound must be > 0, got"
+          f" {self.cauchy_schwarz_max_bound}."
+      )
+    if self.use_cauchy_schwarz_softmax and self.max_logit_const is not None:
+      raise ValueError(
+          "use_cauchy_schwarz_softmax cannot be combined with max_logit_const."
+      )
 
   @property
   def explicit_mxu_mode(self) -> str | None:
@@ -326,6 +343,7 @@ def _use_native_layout(
     *,
     is_mqa,
     segmented_backward=False,
+    allow_cauchy_schwarz=False,
 ):
   """Select the sequence-minor layout without changing attention semantics.
 
@@ -340,10 +358,19 @@ def _use_native_layout(
       and q.dtype == k.dtype == v.dtype == jnp.bfloat16
       and config.q_layout == config.k_layout == config.v_layout
       == QKVLayout.SEQ_MINOR
-      and (config.max_logit_const == 0.0 or segmented_backward)
+      and (
+          (
+              (config.max_logit_const == 0.0 or segmented_backward)
+              and config.combine_log2_scale
+              and config.softmax_scale is not None
+          )
+          or (
+              allow_cauchy_schwarz
+              and config.use_cauchy_schwarz_softmax
+              and config.max_logit_const is None
+          )
+      )
       and config.use_base2_exp
-      and config.combine_log2_scale
-      and config.softmax_scale is not None
       and config.attn_logits_soft_cap is None
       and segment_ids is not None
       and mask_info.partial_mask_blocks is None
@@ -486,6 +513,8 @@ def flash_attention_kernel(
     mask_ref,
     q_sequence_ref,
     max_logit_value_ref,
+    cs_bound_ref,
+    cs_k_mean_ref,
     # Outputs
     o_ref,
     logsumexp_ref,
@@ -495,7 +524,7 @@ def flash_attention_kernel(
     m_scratch_ref,
     l_scratch_ref,
     o_scratch_ref,
-    *,
+    *extra_scratch_refs,
     mask_value: float,
     kv_steps: int,
     bq: int,
@@ -506,10 +535,12 @@ def flash_attention_kernel(
     fuse_reciprocal: bool,  # config.fuse_reciprocal or not save_residuals
     config: SplashConfig,
     native_layout: bool = False,
+    in_kernel_cs: bool = False,
     pack_rowsum: bool = False,
     align_subtiles: bool = False,
 ):
   del mask_next_ref, active_rows_ref
+  cs_bound_scratch_ref = extra_scratch_refs[0] if in_kernel_cs else None
   float32 = jnp.float32
   HEAD_DIM_MINOR = QKVLayout.HEAD_DIM_MINOR
   attn_logits_soft_cap = config.attn_logits_soft_cap
@@ -559,6 +590,19 @@ def flash_attention_kernel(
   if config.use_base2_exp and max_logit_estimate is not None:
     max_logit_estimate *= LOG2E
 
+  if in_kernel_cs:
+    cs_scale = 1.0 if config.softmax_scale is None else float(config.softmax_scale)
+    cs_log_scale = LOG2E if config.use_base2_exp else 1.0
+    k_max_norm_h = cs_bound_ref[0, h]
+    cs_bound = None
+    use_cs = None
+  elif cs_bound_ref is not None:
+    cs_bound = cs_bound_ref[0, h]
+    use_cs = cs_bound >= 0.0
+  else:
+    cs_bound = None
+    use_cs = None
+
   # A segment often starts inside the first subtile and spans the next
   # seven (01 followed by seven 10 states, low bits first). Seed O with
   # the first PV result instead of clearing and reading back two buffers.
@@ -578,7 +622,72 @@ def flash_attention_kernel(
       if config.use_base2_exp:
         sink *= LOG2E
 
-    if sinks_ref is None and max_logit_estimate is None:
+    if in_kernel_cs:
+      # Algebraic identity: (K - 1*mu^T)^T Q - M(q) = K^T Q - (M(q) + Q^T mu).
+      # Compute per-Q-token M_eff(q) once per Q block in init() so compute
+      # steps never touch K, add zero extra ops, and get exact per-Q bounds.
+      if native_layout:
+        q_f32 = q_ref[...].astype(float32)
+        q_norm = jnp.sqrt(jnp.sum(q_f32 * q_f32, axis=0, keepdims=True))
+        m_q = (
+            jnp.float32(cs_scale * 1.005) * q_norm * k_max_norm_h
+            + jnp.float32(1e-3)
+        )
+        m_q_max = jnp.max(
+            jnp.broadcast_to(m_q, (NUM_SUBLANES, bq)), axis=-1, keepdims=True
+        )
+        use_cs_vec = (
+            jnp.broadcast_to(m_q_max, cs_bound_scratch_ref.shape)
+            <= jnp.float32(config.cauchy_schwarz_max_bound)
+        )
+        q_dot_mu = jnp.float32(cs_scale) * jnp.sum(
+            q_f32 * cs_k_mean_ref[:, :1], axis=0, keepdims=True
+        )
+        m_eff = jnp.broadcast_to(
+            (m_q + q_dot_mu) * jnp.float32(cs_log_scale), m_scratch_ref.shape
+        )
+      else:
+        q_f32 = (
+            q_ref[...].astype(float32)
+            if config.q_layout == HEAD_DIM_MINOR
+            else q_ref[...].T.astype(float32)
+        )
+        k_mean_row = (
+            cs_k_mean_ref[:1, :]
+            if config.k_layout == HEAD_DIM_MINOR
+            else cs_k_mean_ref[:, :1].T
+        )
+        q_norm = jnp.sqrt(jnp.sum(q_f32 * q_f32, axis=-1, keepdims=True))
+        m_q = (
+            jnp.float32(cs_scale * 1.005) * q_norm * k_max_norm_h
+            + jnp.float32(1e-3)
+        )
+        m_q_max = jnp.max(
+            jnp.broadcast_to(m_q, (bq, NUM_LANES)), axis=0, keepdims=True
+        )
+        use_cs_vec = (
+            jnp.broadcast_to(m_q_max, cs_bound_scratch_ref.shape)
+            <= jnp.float32(config.cauchy_schwarz_max_bound)
+        )
+        q_dot_mu = jnp.float32(cs_scale) * jnp.sum(
+            q_f32 * k_mean_row, axis=-1, keepdims=True
+        )
+        m_eff = jnp.broadcast_to(
+            (m_q + q_dot_mu) * jnp.float32(cs_log_scale), m_scratch_ref.shape
+        )
+      cs_flag_vec = jnp.where(use_cs_vec, jnp.float32(1.0), jnp.float32(-1.0))
+      cs_bound_scratch_ref[...] = cs_flag_vec
+      m_scratch_ref[...] = jnp.where(
+          cs_flag_vec[0, 0] >= 0.0,
+          m_eff,
+          jnp.full_like(m_scratch_ref, mask_value),
+      )
+      l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
+    elif cs_bound_ref is not None:
+      m_init_val = jnp.where(use_cs, cs_bound, mask_value)
+      m_scratch_ref[...] = jnp.full_like(m_scratch_ref, m_init_val)
+      l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
+    elif sinks_ref is None and max_logit_estimate is None:
       m_scratch_ref[...] = jnp.full_like(m_scratch_ref, mask_value)
       if not pack_rowsum:
         l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
@@ -595,6 +704,10 @@ def flash_attention_kernel(
           sink - jnp.full_like(l_scratch_ref, max_logit_estimate)
       )
 
+  if in_kernel_cs:
+    cs_bound = cs_bound_scratch_ref[...][0, 0]
+    use_cs = cs_bound >= 0.0
+
   def store_output_stat(ref, value):
     ref[...] = (
         jnp.broadcast_to(value[:, :1].T, (NUM_SUBLANES, bq))
@@ -602,60 +715,156 @@ def flash_attention_kernel(
         else value
     ).astype(ref.dtype)
 
-  resident_q = q_ref[...] if native_layout else None
+  if native_layout and not (
+      cs_bound_ref is not None and subtile_mask_ref is not None
+  ):
+    resident_q = q_ref[...]
+    if config.use_base2_exp and config.softmax_scale is None:
+      resident_q = resident_q * LOG2E
+  else:
+    resident_q = None
+
+  def _load_resident_q():
+    if resident_q is not None:
+      return resident_q
+    q_val = q_ref[...]
+    if config.use_base2_exp and config.softmax_scale is None:
+      q_val = q_val * LOG2E
+    return q_val
 
   def kvmajor_body(
-      kv_compute_index, has_partial_mask, apply_segment_mask=True
+      kv_compute_index,
+      has_partial_mask,
+      apply_segment_mask: bool = True,
+      fixed_max_bound=None,
+      q_native=None,
+      use_m_scratch_bound: bool = False,
   ):
     # Keep P as [KV, Q] so V @ P accumulates directly into [D, Q].
     # This avoids padding D in the minor axis of the output scratch buffer.
     window = pl.ds(kv_compute_index * bkv_compute, bkv_compute)
+    q_mat = q_native if q_native is not None else _load_resident_q()
     logits = lax.dot_general(
-        k_ref[:, window], resident_q, TN_DIM_NUMBERS,
+        k_ref[:, window], q_mat, TN_DIM_NUMBERS,
         preferred_element_type=jnp.float32,
     )
-    logits *= jnp.float32(config.softmax_scale * LOG2E)
+    if config.softmax_scale is not None:
+      if config.use_base2_exp and config.combine_log2_scale:
+        logits *= jnp.float32(config.softmax_scale * LOG2E)
+      else:
+        logits *= jnp.float32(config.softmax_scale)
+        if config.use_base2_exp:
+          logits *= jnp.float32(LOG2E)
     if apply_segment_mask and (
         not config.segment_mask_on_partial_only or has_partial_mask
     ):
       q_ids = (
           q_segment_ids_ref[:1, :]
-          if q_segment_ids_ref.shape[0] == 1
+          if q_segment_ids_ref.shape[0] <= NUM_SUBLANES
           else q_segment_ids_ref[:, :1].T
       )
       kv_ids = kv_segment_ids_ref[:1, window].T
       logits = jnp.where(kv_ids == q_ids, logits, mask_value)
-    probabilities = jnp.exp2(logits - max_logit_estimate)
-    current_l = jnp.sum(probabilities, axis=0, keepdims=True)
-    l_scratch_ref[...] += jnp.broadcast_to(current_l, l_scratch_ref.shape)
-    # The reference PV consumes FP32 P; do not introduce a BF16 cast here.
-    values = v_ref[:, window]
+    exp = jnp.exp2 if config.use_base2_exp else jnp.exp
+    bound = (
+        m_scratch_ref[:1, :]
+        if use_m_scratch_bound
+        else (
+            fixed_max_bound
+            if fixed_max_bound is not None
+            else max_logit_estimate
+        )
+    )
+    v_dim = v_ref.shape[0]
     # Pad only the non-reducing PV dimension; keep stored values and gradients
     # at their original width while improving narrow-head MXU mapping.
-    pv_width = 120 if values.shape[0] == 72 else NUM_LANES
-    values = jnp.pad(values, ((0, max(0, pv_width - values.shape[0])), (0, 0)))
+    pv_width = 120 if v_dim == 72 else max(v_dim, NUM_LANES)
+    fuse_pv_rowsum = (
+        (config.use_cauchy_schwarz_softmax or config.fwd_pv_rowsum)
+        and bound is not None
+        and v_dim % NUM_SUBLANES == 0
+        and pv_width - v_dim >= NUM_SUBLANES
+    )
+    if bound is None:
+      m_prev = m_scratch_ref[...]
+      l_prev = l_scratch_ref[...]
+      m_curr = jnp.max(logits, axis=0, keepdims=True)
+      m_next = jnp.maximum(m_prev, jnp.broadcast_to(m_curr, m_prev.shape))
+      probabilities = exp(logits - m_next[:1, :])
+      alpha = exp(m_prev - m_next)
+      if not fuse_pv_rowsum:
+        current_l = jnp.sum(probabilities, axis=0, keepdims=True)
+        l_next = jnp.broadcast_to(current_l, l_prev.shape) + alpha * l_prev
+        m_scratch_ref[...], l_scratch_ref[...] = m_next, l_next
+      else:
+        m_scratch_ref[...] = m_next
+    else:
+      probabilities = exp(logits - bound)
+      if not fuse_pv_rowsum:
+        current_l = jnp.sum(probabilities, axis=0, keepdims=True)
+        l_scratch_ref[...] += jnp.broadcast_to(current_l, l_scratch_ref.shape)
+      alpha = None
+    # The reference PV consumes FP32 P; do not introduce a BF16 cast here.
+    values = v_ref[:, window]
+    if fuse_pv_rowsum:
+      # Pack 8 all-1.0 rows into the spare PV padding sublanes so the PV MXU
+      # computes 1 @ P = sum(P, axis=0) for free, removing the VPU rowsum.
+      ones_rows = jnp.ones((NUM_SUBLANES, bkv_compute), dtype=values.dtype)
+      values = jnp.concatenate([values, ones_rows], axis=0)
+      rem_pad = pv_width - v_dim - NUM_SUBLANES
+      if rem_pad > 0:
+        values = jnp.pad(values, ((0, rem_pad), (0, 0)))
+    elif pv_width > v_dim:
+      values = jnp.pad(values, ((0, pv_width - v_dim), (0, 0)))
     output_t = lax.dot_general(
         values, probabilities, NN_DIM_NUMBERS,
         preferred_element_type=jnp.float32,
     )
-    o_scratch_ref[...] += output_t[:v_ref.shape[0], :]
+    o_curr = output_t[:v_dim, :]
+    if alpha is None:
+      o_scratch_ref[...] += o_curr
+      if fuse_pv_rowsum:
+        l_scratch_ref[...] += output_t[v_dim : v_dim + NUM_SUBLANES, :]
+    else:
+      o_scratch_ref[...] = alpha[:1, :] * o_scratch_ref[...] + o_curr
+      if fuse_pv_rowsum:
+        l_scratch_ref[...] = (
+            output_t[v_dim : v_dim + NUM_SUBLANES, :] + alpha * l_prev
+        )
 
   def body(
       kv_compute_index,
       carry,
       has_partial_mask=False,
       apply_segment_mask: bool = True,
+      fixed_max_bound=None,
+      q_native=None,
+      use_m_scratch_bound: bool = False,
   ):
     if native_layout:
-      kvmajor_body(kv_compute_index, has_partial_mask, apply_segment_mask)
+      kvmajor_body(
+          kv_compute_index,
+          has_partial_mask,
+          apply_segment_mask=apply_segment_mask,
+          fixed_max_bound=fixed_max_bound,
+          q_native=q_native,
+          use_m_scratch_bound=use_m_scratch_bound,
+      )
       return
     slice_k = pl.ds(kv_compute_index * bkv_compute, bkv_compute)
+    bound = (
+        fixed_max_bound if fixed_max_bound is not None else max_logit_estimate
+    )
+    use_fixed = use_m_scratch_bound or (bound is not None)
     if carry is None:
-      m_prev = m_scratch_ref[...]
+      m_prev = (
+          m_scratch_ref[...] if (not use_fixed or use_m_scratch_bound) else None
+      )
       l_prev = None if pack_rowsum else l_scratch_ref[...]
     else:
       m_prev, l_prev, o_prev = carry
-    assert m_prev.shape == (bq, NUM_LANES)
+    if m_prev is not None:
+      assert m_prev.shape == (bq, NUM_LANES)
     assert pack_rowsum or l_prev.shape == (bq, NUM_LANES)
 
     q = q_ref[...] if config.q_layout == HEAD_DIM_MINOR else q_ref[...].T
@@ -703,7 +912,7 @@ def flash_attention_kernel(
 
     qk = apply_mask_and_soft_cap()
 
-    if max_logit_estimate is None:
+    if not use_fixed:
       if groups_per_window == 4 and bkv_compute == 4 * NUM_LANES:
         # Fold four lane groups into one before the cross-lane reduction.
         split = 2 * NUM_LANES
@@ -725,15 +934,17 @@ def flash_attention_kernel(
       )
 
     exp = jnp.exp2 if config.use_base2_exp else jnp.exp
-    if max_logit_estimate is None:
+    if use_m_scratch_bound:
+      s_curr = exp(qk - jnp.tile(m_prev, (1, bkv_repeats)))
+    elif not use_fixed:
       s_curr = exp(qk - jnp.tile(m_next, (1, bkv_repeats)))
     else:
-      s_curr = exp(qk - max_logit_estimate)
+      s_curr = exp(qk - bound)
     assert s_curr.shape == (bq, bkv_compute)
 
     pv_rowsum = (
         config.fwd_pv_rowsum
-        and max_logit_estimate is None
+        and not use_fixed
         and config.v_layout == QKVLayout.SEQ_MINOR
         and v_ref.dtype == jnp.bfloat16
         and head_dim_v <= NUM_LANES
@@ -770,7 +981,7 @@ def flash_attention_kernel(
       l_curr = pv[:, NUM_LANES:]
     else:
       l_curr = lax.broadcast_in_dim(s_curr.sum(axis=-1), l_prev.shape, (0,))
-    if max_logit_estimate is None:
+    if not use_fixed:
       alpha = exp(m_prev - m_next)
       l_next = l_curr + alpha * l_prev
       if carry is None:
@@ -785,7 +996,7 @@ def flash_attention_kernel(
       else:
         o_curr = lax.dot_general(s_curr, v_ref[:, slice_k], NT_DIM_NUMBERS)
 
-    if max_logit_estimate is None:
+    if not use_fixed:
       alpha_o = jnp.tile(alpha, (1, head_dim_v_repeats))
       alpha_o = alpha_o[..., : o_scratch_ref.shape[-1]]
       if carry is not None:
@@ -799,203 +1010,372 @@ def flash_attention_kernel(
       k_ref.shape[0 if config.k_layout == HEAD_DIM_MINOR else 1] // bkv_compute
   )
 
-  if groups_per_window > 1:
-    num_iters = 8
+  if cs_bound_ref is not None:
+    if subtile_mask_ref is not None:
+      subtile_word = subtile_mask_ref[grid_idx].astype(jnp.int32)
+      all_full_code = sum(2 << (2 * s) for s in range(num_iters))
+      all_full_i32 = jnp.int32(np.uint32(all_full_code).astype(np.int32))
+      is_all_full = subtile_word == all_full_i32
+      unroll_all_full = config.fwd_kv_unroll and num_iters <= 2
 
-  def run_window(has_partial_mask, start=0, packed_mask=None):
-    if packed_mask is not None:
+      def _subtile_kind(s):
+        return lax.shift_right_logical(subtile_word, s * jnp.int32(2)) & jnp.int32(3)
 
-      def subtile_step(t, _):
-        st = (packed_mask >> (2 * t)) & 3
+      def _run_cs_subtiles(has_partial_mask: bool):
+        def _online_subtile_step(s, _):
+          sk = _subtile_kind(s)
 
-        @pl.when(st == 2)
-        def _():
-          body(
-              start + t,
-              None,
-              has_partial_mask=has_partial_mask,
-              apply_segment_mask=False,
-          )
-
-        @pl.when(st == 1)
-        def _():
-          body(
-              start + t,
-              None,
-              has_partial_mask=has_partial_mask,
-              apply_segment_mask=True,
-          )
-
-      if num_iters == 1:
-        subtile_step(0, None)
-      else:
-        all_full_val = sum(2 << (2 * t) for t in range(num_iters))
-        if num_iters == 16:
-          all_full_val -= 1 << 32  # Interpret 0xAAAAAAAA as signed int32.
-        odd_mask = sum(1 << (2 * t) for t in range(num_iters))
-        is_all_full = packed_mask == all_full_val
-        is_all_active_partial = jnp.logical_and(
-            jnp.logical_not(is_all_full),
-            ((packed_mask | (packed_mask >> 1)) & odd_mask) == odd_mask,
-        )
-        has_empty = jnp.logical_not(
-            jnp.logical_or(is_all_full, is_all_active_partial)
-        )
-
-        coalesce = align_subtiles and config.fwd_coalesce_subtiles
-
-        def run_group(first, masked):
-          # The aligned path packs L into O. Keep the original QK/PV and
-          # online recurrence for each subtile, in ascending KV order.
-          state = None
-          if config.fwd_carry:
-            state = m_scratch_ref[...], None, o_scratch_ref[...]
-          for offset, apply_mask in enumerate(masked):
-            state = body(
-                start + first + offset, state, has_partial_mask, apply_mask
-            )
-          if state is not None:
-            m_scratch_ref[...], o_scratch_ref[...] = state[0], state[2]
-
-        if coalesce:
-          # A segment may start or end inside the first or last subtile.
-          # Only skip comparisons if all six interior states are full.
-          edges = is_all_active_partial & ((packed_mask & 0x3FFC) == 0x2AA8)
-          is_all_active_partial &= ~edges
-
-          @pl.when(edges)
+          @pl.when(sk == 2)
           def _():
-            run_group(0, (True,) + (False,) * 6 + (True,))
-
-        def run_dense(apply_segment_mask):
-          # A fully active program has no intervening writes from the sparse
-          # loop. Expose its recurrence to the scheduler without reordering KV.
-          state = None
-          if config.fwd_carry and max_logit_estimate is None and not native_layout:
-            state = (
-                m_scratch_ref[...],
-                None if pack_rowsum else l_scratch_ref[...],
-                o_scratch_ref[...],
+            body(
+                s,
+                None,
+                has_partial_mask=has_partial_mask,
+                apply_segment_mask=False,
             )
 
-          def advance(t, carry):
-            return body(start + t, carry, has_partial_mask, apply_segment_mask)
+          @pl.when(sk == 1)
+          def _():
+            body(
+                s,
+                None,
+                has_partial_mask=has_partial_mask,
+                apply_segment_mask=True,
+            )
 
-          state = lax.fori_loop(
+        def _cs_subtile_step(s, _):
+          sk = _subtile_kind(s)
+
+          @pl.when(sk == 2)
+          def _():
+            body(
+                s,
+                None,
+                has_partial_mask=has_partial_mask,
+                apply_segment_mask=False,
+                fixed_max_bound=None if in_kernel_cs else cs_bound,
+                use_m_scratch_bound=in_kernel_cs,
+            )
+
+          @pl.when(sk == 1)
+          def _():
+            body(
+                s,
+                None,
+                has_partial_mask=has_partial_mask,
+                apply_segment_mask=True,
+                fixed_max_bound=None if in_kernel_cs else cs_bound,
+                use_m_scratch_bound=in_kernel_cs,
+            )
+
+        @pl.when(jnp.logical_and(is_all_full, use_cs))
+        def _():
+          q_nat = (
+              _load_resident_q()
+              if (native_layout and unroll_all_full)
+              else None
+          )
+          lax.fori_loop(
               0,
               num_iters,
-              advance,
-              state,
-              unroll=config.fwd_kv_unroll,
+              partial(
+                  body,
+                  has_partial_mask=has_partial_mask,
+                  apply_segment_mask=False,
+                  fixed_max_bound=None if in_kernel_cs else cs_bound,
+                  q_native=q_nat,
+                  use_m_scratch_bound=in_kernel_cs,
+              ),
+              None,
+              unroll=unroll_all_full,
           )
-          if state is not None:
-            m_scratch_ref[...] = state[0]
-            if not pack_rowsum:
-              l_scratch_ref[...] = state[1]
-            o_scratch_ref[...] = state[2]
 
-        @pl.when(is_all_full)
+        @pl.when(jnp.logical_and(jnp.logical_not(is_all_full), use_cs))
         def _():
-          run_dense(False)
+          lax.fori_loop(0, num_iters, _cs_subtile_step, None, unroll=False)
 
-        @pl.when(is_all_active_partial)
+        @pl.when(jnp.logical_not(use_cs))
         def _():
-          run_dense(True)
+          lax.fori_loop(0, num_iters, _online_subtile_step, None, unroll=False)
 
-        @pl.when(has_empty)
+      if mask_ref is None and mask_function is None:
+        @pl.when(should_run)
         def _():
-          def step(bits):
-            if coalesce:
-              t, four, two, first_three_full, remaining = _next_subtile_group(bits)
-              # The fourth subtile can be a partial boundary. Mixed runs
-              # retain exact ID checks across the entire group.
-              @pl.when(four & first_three_full)
-              def _():
-                run_group(t, (False, False, False, True))
-
-              @pl.when(four & ~first_three_full)
-              def _():
-                run_group(t, (True,) * 4)
-
-              @pl.when(two)
-              def _():
-                run_group(t, (True, True))
-
-              @pl.when(~(four | two))
-              def _():
-                subtile_step(t, None)
-
-              return remaining
-
-            # Each live state (01 partial, 10 full) has exactly one set bit.
-            # Consume in KV order. The high bit can be set for 16 subtiles.
-            lowest = bits & -bits
-            t = (31 - lax.clz(lowest)) >> 1
-            subtile_step(t, None)
-            return bits ^ lowest
-
-          lax.while_loop(lambda bits: bits != 0, step, packed_mask)
-    else:
-      lax.fori_loop(
-          0,
-          num_iters,
-          partial(body, has_partial_mask=has_partial_mask),
-          None,
-          unroll=config.fwd_kv_unroll,
-      )
-
-  if seed_first_group:
-    @pl.when(seed)
-    def _():
-      state = (jnp.full_like(m_scratch_ref, mask_value), None, None)
-      for t in range(8):
-        state = body(t, state, apply_segment_mask=(t == 0))
-      m_scratch_ref[...], o_scratch_ref[...] = state[0], state[2]
-
-    # Keep the second half, including the sign bit of its last state.
-    states = jnp.where(seed, states & -65536, states)
-
-  def run_subtiles(has_partial_mask: bool):
-    if groups_per_window > 1:
-      # Reuse one eight-subtile body for every group in this DMA.
-      # Keep the outer loop rolled to avoid duplicating the entire ISA.
-      def run_eight(i, _):
-        if groups_per_window == 4:
-          bits = jnp.where(i < 2, states, upper)
-          word = (bits >> (16 * (i & 1))) & 0xFFFF
-        else:
-          word = (states >> (16 * i)) & 0xFFFF
-
-        @pl.when(word != 0)
-        def _():
-          run_window(has_partial_mask, 8 * i, word)
-
-      if groups_per_window == 4:
-        # Each word holds two groups. Trim only the empty suffix, keeping
-        # holes and the sign bit of the last subtile in each word intact.
-        group_count = jnp.where(
-            upper != 0,
-            jnp.where((upper >> 16) != 0, 4, 3),
-            jnp.where((states >> 16) != 0, 2, 1),
-        )
+          _run_cs_subtiles(has_partial_mask=False)
       else:
-        group_count = groups_per_window
-      lax.fori_loop(0, group_count, run_eight, None, unroll=False)
-    elif align_subtiles:
-      run_window(has_partial_mask, packed_mask=states)
-    elif subtile_mask_ref is not None:
-      word = subtile_mask_ref[grid_idx].astype(jnp.int32)
-      run_window(has_partial_mask, packed_mask=word)
+        @pl.when(jnp.logical_and(should_not_mask, should_run))
+        def _():
+          _run_cs_subtiles(has_partial_mask=False)
+
+        @pl.when(jnp.logical_and(jnp.logical_not(should_not_mask), should_run))
+        def _():
+          _run_cs_subtiles(has_partial_mask=True)
     else:
-      run_window(has_partial_mask)
+      @pl.when(
+          jnp.logical_and(jnp.logical_and(should_not_mask, should_run), use_cs)
+      )
+      def _():
+        q_nat = _load_resident_q() if native_layout else None
+        lax.fori_loop(
+            0,
+            num_iters,
+            partial(
+                body,
+                fixed_max_bound=None if in_kernel_cs else cs_bound,
+                q_native=q_nat,
+                use_m_scratch_bound=in_kernel_cs,
+            ),
+            None,
+            unroll=config.fwd_kv_unroll,
+        )
 
-  @pl.when(jnp.logical_and(should_not_mask, should_run))
-  def _():
-    run_subtiles(has_partial_mask=False)
+      @pl.when(
+          jnp.logical_and(
+              jnp.logical_and(jnp.logical_not(should_not_mask), should_run),
+              use_cs,
+          )
+      )
+      def _():
+        q_nat = _load_resident_q() if native_layout else None
+        lax.fori_loop(
+            0,
+            num_iters,
+            partial(
+                body,
+                has_partial_mask=True,
+                fixed_max_bound=None if in_kernel_cs else cs_bound,
+                q_native=q_nat,
+                use_m_scratch_bound=in_kernel_cs,
+            ),
+            None,
+            unroll=config.fwd_kv_unroll,
+        )
 
-  @pl.when(jnp.logical_and(jnp.logical_not(should_not_mask), should_run))
-  def _():
-    run_subtiles(has_partial_mask=True)
+      @pl.when(
+          jnp.logical_and(
+              jnp.logical_and(should_not_mask, should_run),
+              jnp.logical_not(use_cs),
+          )
+      )
+      def _():
+        q_nat = _load_resident_q() if native_layout else None
+        lax.fori_loop(
+            0, num_iters, partial(body, q_native=q_nat), None, unroll=False
+        )
+
+      @pl.when(
+          jnp.logical_and(
+              jnp.logical_and(jnp.logical_not(should_not_mask), should_run),
+              jnp.logical_not(use_cs),
+          )
+      )
+      def _():
+        q_nat = _load_resident_q() if native_layout else None
+        lax.fori_loop(
+            0,
+            num_iters,
+            partial(body, has_partial_mask=True, q_native=q_nat),
+            None,
+            unroll=False,
+        )
+  else:
+    if groups_per_window > 1:
+      num_iters = 8
+
+    def run_window(has_partial_mask, start=0, packed_mask=None):
+      if packed_mask is not None:
+
+        def subtile_step(t, _):
+          st = (packed_mask >> (2 * t)) & 3
+
+          @pl.when(st == 2)
+          def _():
+            body(
+                start + t,
+                None,
+                has_partial_mask=has_partial_mask,
+                apply_segment_mask=False,
+            )
+
+          @pl.when(st == 1)
+          def _():
+            body(
+                start + t,
+                None,
+                has_partial_mask=has_partial_mask,
+                apply_segment_mask=True,
+            )
+
+        if num_iters == 1:
+          subtile_step(0, None)
+        else:
+          all_full_val = sum(2 << (2 * t) for t in range(num_iters))
+          if num_iters == 16:
+            all_full_val -= 1 << 32  # Interpret 0xAAAAAAAA as signed int32.
+          odd_mask = sum(1 << (2 * t) for t in range(num_iters))
+          is_all_full = packed_mask == all_full_val
+          is_all_active_partial = jnp.logical_and(
+              jnp.logical_not(is_all_full),
+              ((packed_mask | (packed_mask >> 1)) & odd_mask) == odd_mask,
+          )
+          has_empty = jnp.logical_not(
+              jnp.logical_or(is_all_full, is_all_active_partial)
+          )
+
+          coalesce = align_subtiles and config.fwd_coalesce_subtiles
+
+          def run_group(first, masked):
+            # The aligned path packs L into O. Keep the original QK/PV and
+            # online recurrence for each subtile, in ascending KV order.
+            state = None
+            if config.fwd_carry:
+              state = m_scratch_ref[...], None, o_scratch_ref[...]
+            for offset, apply_mask in enumerate(masked):
+              state = body(
+                  start + first + offset, state, has_partial_mask, apply_mask
+              )
+            if state is not None:
+              m_scratch_ref[...], o_scratch_ref[...] = state[0], state[2]
+
+          if coalesce:
+            # A segment may start or end inside the first or last subtile.
+            # Only skip comparisons if all six interior states are full.
+            edges = is_all_active_partial & ((packed_mask & 0x3FFC) == 0x2AA8)
+            is_all_active_partial &= ~edges
+
+            @pl.when(edges)
+            def _():
+              run_group(0, (True,) + (False,) * 6 + (True,))
+
+          def run_dense(apply_segment_mask):
+            # A fully active program has no intervening writes from the sparse
+            # loop. Expose its recurrence to the scheduler without reordering KV.
+            state = None
+            if config.fwd_carry and max_logit_estimate is None and not native_layout:
+              state = (
+                  m_scratch_ref[...],
+                  None if pack_rowsum else l_scratch_ref[...],
+                  o_scratch_ref[...],
+              )
+
+            def advance(t, carry):
+              return body(start + t, carry, has_partial_mask, apply_segment_mask)
+
+            state = lax.fori_loop(
+                0,
+                num_iters,
+                advance,
+                state,
+                unroll=config.fwd_kv_unroll,
+            )
+            if state is not None:
+              m_scratch_ref[...] = state[0]
+              if not pack_rowsum:
+                l_scratch_ref[...] = state[1]
+              o_scratch_ref[...] = state[2]
+
+          @pl.when(is_all_full)
+          def _():
+            run_dense(False)
+
+          @pl.when(is_all_active_partial)
+          def _():
+            run_dense(True)
+
+          @pl.when(has_empty)
+          def _():
+            def step(bits):
+              if coalesce:
+                t, four, two, first_three_full, remaining = _next_subtile_group(bits)
+                # The fourth subtile can be a partial boundary. Mixed runs
+                # retain exact ID checks across the entire group.
+                @pl.when(four & first_three_full)
+                def _():
+                  run_group(t, (False, False, False, True))
+
+                @pl.when(four & ~first_three_full)
+                def _():
+                  run_group(t, (True,) * 4)
+
+                @pl.when(two)
+                def _():
+                  run_group(t, (True, True))
+
+                @pl.when(~(four | two))
+                def _():
+                  subtile_step(t, None)
+
+                return remaining
+
+              # Each live state (01 partial, 10 full) has exactly one set bit.
+              # Consume in KV order. The high bit can be set for 16 subtiles.
+              lowest = bits & -bits
+              t = (31 - lax.clz(lowest)) >> 1
+              subtile_step(t, None)
+              return bits ^ lowest
+
+            lax.while_loop(lambda bits: bits != 0, step, packed_mask)
+      else:
+        lax.fori_loop(
+            0,
+            num_iters,
+            partial(body, has_partial_mask=has_partial_mask),
+            None,
+            unroll=config.fwd_kv_unroll,
+        )
+
+    if seed_first_group:
+      @pl.when(seed)
+      def _():
+        state = (jnp.full_like(m_scratch_ref, mask_value), None, None)
+        for t in range(8):
+          state = body(t, state, apply_segment_mask=(t == 0))
+        m_scratch_ref[...], o_scratch_ref[...] = state[0], state[2]
+
+      # Keep the second half, including the sign bit of its last state.
+      states = jnp.where(seed, states & -65536, states)
+
+    def run_subtiles(has_partial_mask: bool):
+      if groups_per_window > 1:
+        # Reuse one eight-subtile body for every group in this DMA.
+        # Keep the outer loop rolled to avoid duplicating the entire ISA.
+        def run_eight(i, _):
+          if groups_per_window == 4:
+            bits = jnp.where(i < 2, states, upper)
+            word = (bits >> (16 * (i & 1))) & 0xFFFF
+          else:
+            word = (states >> (16 * i)) & 0xFFFF
+
+          @pl.when(word != 0)
+          def _():
+            run_window(has_partial_mask, 8 * i, word)
+
+        if groups_per_window == 4:
+          # Each word holds two groups. Trim only the empty suffix, keeping
+          # holes and the sign bit of the last subtile in each word intact.
+          group_count = jnp.where(
+              upper != 0,
+              jnp.where((upper >> 16) != 0, 4, 3),
+              jnp.where((states >> 16) != 0, 2, 1),
+          )
+        else:
+          group_count = groups_per_window
+        lax.fori_loop(0, group_count, run_eight, None, unroll=False)
+      elif align_subtiles:
+        run_window(has_partial_mask, packed_mask=states)
+      elif subtile_mask_ref is not None:
+        word = subtile_mask_ref[grid_idx].astype(jnp.int32)
+        run_window(has_partial_mask, packed_mask=word)
+      else:
+        run_window(has_partial_mask)
+
+    @pl.when(jnp.logical_and(should_not_mask, should_run))
+    def _():
+      run_subtiles(has_partial_mask=False)
+
+    @pl.when(jnp.logical_and(jnp.logical_not(should_not_mask), should_run))
+    def _():
+      run_subtiles(has_partial_mask=True)
 
   @pl.when(should_write)
   def end():
@@ -1070,6 +1450,219 @@ def _bytes(x: jax.Array | jax.ShapeDtypeStruct | None) -> int:
   else:
     raise ValueError(f"Unsupported dtype: {x.dtype}")
   return math.ceil(math.prod(x.shape) * info(x.dtype).bits / 8)
+
+
+def _downcast_smem_array(arr: jax.Array, max_value: int) -> jax.Array:
+  if max_value <= np.iinfo(np.int8).max:
+    return arr.astype(jnp.int8)
+  if max_value <= np.iinfo(np.int16).max:
+    return arr.astype(jnp.int16)
+  return arr.astype(jnp.int32)
+
+
+def _compute_active_kv_cs_stats_pallas(
+    k_arranged: jax.Array,
+    mask_info: MaskInfo,
+    kv_seq_len: int,
+    head_dim_qk: int,
+    num_kv_heads: int,
+    bkv: int,
+    k_layout: QKVLayout,
+    is_mqa: bool,
+    kernel_name: str,
+    interpret: bool,
+) -> tuple[jax.Array, jax.Array]:
+  """Computes per-head active-KV mean and centered max L2 norm using large DMA bursts."""
+  assert mask_info.active_cols is not None
+  assert mask_info.block_mask is not None
+  assert mask_info.num_active_blocks is not None
+
+  kv_blocks = kv_seq_len // bkv
+  p2_max = mask_info.active_cols.shape[0]
+  n_p2 = mask_info.num_active_blocks[0].astype(jnp.int32)
+  valid_p2 = (jnp.arange(p2_max, dtype=jnp.int32) < n_p2) & (
+      mask_info.block_mask.astype(jnp.int32) != 0
+  )
+  active_kv_fine = (
+      jnp.zeros((kv_blocks,), dtype=jnp.bool_)
+      .at[mask_info.active_cols.astype(jnp.int32)]
+      .max(valid_p2)
+  )
+
+  # Pick a large DMA window (up to 8192 tokens = ~1.18 MB/block) so strided
+  # HBM DMA latency is amortized over long contiguous bursts.
+  max_cand = max(bkv, kv_seq_len // 4)
+  bkv_p1 = bkv
+  for cand in (8192, 4096, 2048, 1024, 512, 256, 128):
+    if (
+        cand >= bkv
+        and cand <= max_cand
+        and kv_seq_len % cand == 0
+        and cand % bkv == 0
+    ):
+      bkv_p1 = cand
+      break
+
+  ratio = bkv_p1 // bkv
+  num_blocks_p1 = kv_seq_len // bkv_p1
+  active_p1_mask = jnp.any(
+      active_kv_fine.reshape(num_blocks_p1, ratio), axis=1
+  )
+  u = jnp.sum(active_p1_mask, dtype=jnp.int32)
+  p1_cols = jnp.argwhere(active_p1_mask, size=num_blocks_p1, fill_value=0)[
+      :, 0
+  ].astype(jnp.int32)
+
+  sched_len = 2 * num_blocks_p1
+  cols_sched = jnp.zeros((sched_len,), dtype=jnp.int32)
+  cols_sched = lax.dynamic_update_slice(cols_sched, p1_cols, (0,))
+  cols_sched = lax.dynamic_update_slice(cols_sched, p1_cols, (u,))
+  cols_sched = _downcast_smem_array(cols_sched, max(num_blocks_p1 - 1, 0))
+
+  idx = jnp.arange(num_blocks_p1, dtype=jnp.int32)
+  p1a_kind = jnp.where(idx == u - 1, jnp.int8(2), jnp.int8(1))
+  p1b_kind = jnp.where(idx == u - 1, jnp.int8(4), jnp.int8(3))
+  kind_sched = jnp.zeros((sched_len,), dtype=jnp.int8)
+  kind_sched = lax.dynamic_update_slice(kind_sched, p1a_kind, (0,))
+  kind_sched = lax.dynamic_update_slice(kind_sched, p1b_kind, (u,))
+  kind_sched = jnp.where(u == 0, jnp.int8(0), kind_sched)
+
+  num_steps = jnp.maximum(2 * u, 1)
+  inv_tokens = jnp.where(
+      u > 0, 1.0 / (u.astype(jnp.float32) * float(bkv_p1)), 0.0
+  ).astype(jnp.float32)
+  inv_tokens_smem = jnp.broadcast_to(inv_tokens[None, None], (NUM_SUBLANES, 1))
+
+  is_hdm = k_layout == QKVLayout.HEAD_DIM_MINOR
+  mean_tile_shape = (
+      (NUM_SUBLANES, head_dim_qk) if is_hdm else (head_dim_qk, NUM_LANES)
+  )
+  mean_full_shape = (num_kv_heads, *mean_tile_shape)
+  norm_full_shape = (num_kv_heads, NUM_SUBLANES, NUM_LANES)
+
+  def stats_kernel(
+      cols_ref,
+      kind_ref,
+      inv_ref,
+      k_ref,
+      k_mean_out_ref,
+      k_max_norm_out_ref,
+      k_mean_scratch_ref,
+      k_max_norm_scratch_ref,
+  ):
+    del cols_ref
+    step = pl.program_id(1)
+    kind = kind_ref[step].astype(jnp.int32)
+    is_empty = kind == 0
+    is_p1a = jnp.logical_or(kind == 1, kind == 2)
+    is_p1a_last = kind == 2
+    is_p1b = jnp.logical_or(kind == 3, kind == 4)
+    is_p1b_last = kind == 4
+    inv_n = inv_ref[0, 0]
+
+    @pl.when(is_empty)
+    def _empty():
+      k_mean_out_ref[...] = jnp.zeros_like(k_mean_out_ref)
+      k_max_norm_out_ref[...] = jnp.zeros_like(k_max_norm_out_ref)
+
+    @pl.when(is_p1a)
+    def _p1a():
+      k_f32 = k_ref[...].astype(jnp.float32)
+      if is_hdm:
+        blk_sum = jnp.broadcast_to(
+            jnp.sum(k_f32, axis=0, keepdims=True), k_mean_scratch_ref.shape
+        )
+      else:
+        blk_sum = jnp.broadcast_to(
+            jnp.sum(k_f32, axis=1, keepdims=True), k_mean_scratch_ref.shape
+        )
+      prev = jnp.where(
+          step == 0,
+          jnp.zeros_like(k_mean_scratch_ref),
+          k_mean_scratch_ref[...],
+      )
+      k_sum = prev + blk_sum
+      k_mean_scratch_ref[...] = jnp.where(is_p1a_last, k_sum * inv_n, k_sum)
+
+      @pl.when(step == 0)
+      def _zero_norm():
+        k_max_norm_scratch_ref[...] = jnp.zeros_like(k_max_norm_scratch_ref)
+
+    @pl.when(is_p1b)
+    def _p1b():
+      k_f32 = k_ref[...].astype(jnp.float32)
+      if is_hdm:
+        k_c = k_f32 - k_mean_scratch_ref[:1, :]
+        norm_sq = jnp.broadcast_to(
+            jnp.sum(k_c * k_c, axis=-1, keepdims=True), (bkv_p1, NUM_LANES)
+        )
+        blk_max_sq = jnp.broadcast_to(
+            jnp.max(norm_sq, axis=0, keepdims=True),
+            k_max_norm_scratch_ref.shape,
+        )
+      else:
+        k_c = k_f32 - k_mean_scratch_ref[:, :1]
+        norm_sq = jnp.broadcast_to(
+            jnp.sum(k_c * k_c, axis=0, keepdims=True), (NUM_SUBLANES, bkv_p1)
+        )
+        blk_max_sq = jnp.broadcast_to(
+            jnp.max(norm_sq, axis=-1, keepdims=True),
+            k_max_norm_scratch_ref.shape,
+        )
+      next_norm = jnp.maximum(
+          k_max_norm_scratch_ref[...], jnp.sqrt(blk_max_sq)
+      )
+      k_max_norm_scratch_ref[...] = next_norm
+
+      @pl.when(is_p1b_last)
+      def _write():
+        k_mean_out_ref[...] = k_mean_scratch_ref[...]
+        k_max_norm_out_ref[...] = next_norm
+
+  def k_p1_index_map(h, step, cols_ref, _kind_ref):
+    col = cols_ref[step].astype(jnp.int32)
+    prefix = () if is_mqa else (h,)
+    return from_head_minor((*prefix, col, 0), k_layout)
+
+  k_block = from_head_minor(
+      (bkv_p1, head_dim_qk) if is_mqa else (None, bkv_p1, head_dim_qk),
+      k_layout,
+  )
+  k_mean_out, k_max_norm_out = pl.pallas_call(
+      stats_kernel,
+      grid_spec=pltpu.PrefetchScalarGridSpec(
+          num_scalar_prefetch=2,
+          in_specs=[
+              pl.BlockSpec(
+                  (NUM_SUBLANES, 1),
+                  lambda *_: (0, 0),
+                  memory_space=pltpu.SMEM,
+              ),
+              pl.BlockSpec(k_block, k_p1_index_map),
+          ],
+          out_specs=[
+              pl.BlockSpec((None, *mean_tile_shape), lambda h, *_: (h, 0, 0)),
+              pl.BlockSpec(
+                  (None, NUM_SUBLANES, NUM_LANES), lambda h, *_: (h, 0, 0)
+              ),
+          ],
+          grid=(num_kv_heads, num_steps),
+          scratch_shapes=[
+              pltpu.VMEM(mean_tile_shape, jnp.float32),
+              pltpu.VMEM((NUM_SUBLANES, NUM_LANES), jnp.float32),
+          ],
+      ),
+      compiler_params=pltpu.CompilerParams(
+          dimension_semantics=("parallel", "arbitrary"),
+      ),
+      out_shape=[
+          jax.ShapeDtypeStruct(mean_full_shape, jnp.float32),
+          jax.ShapeDtypeStruct(norm_full_shape, jnp.float32),
+      ],
+      name=f"{kernel_name}_cs_stats",
+      interpret=interpret,
+  )(cols_sched, kind_sched, inv_tokens_smem, k_arranged)
+  return k_mean_out, k_max_norm_out[:, 0, 0]
 
 
 _SEGMENT_BITMASK_WORDS = 8
@@ -1499,7 +2092,15 @@ def _splash_attention_forward(
     config = dataclasses.replace(config, q_layout=config.fwd_q_layout)
   native_layout = (
       _use_native_layout(
-          config, q, k, v, segment_ids, mask_info, mask_function, is_mqa=is_mqa
+          config,
+          q,
+          k,
+          v,
+          segment_ids,
+          mask_info,
+          mask_function,
+          is_mqa=is_mqa,
+          allow_cauchy_schwarz=True,
       )
       and sinks is None
       and max_logit_value is None
@@ -1512,6 +2113,8 @@ def _splash_attention_forward(
   # well as fixed-shift attention and heads without a spare output lane.
   pack_rowsum = (
       config.fwd_pack_rowsum
+      and not config.use_cauchy_schwarz_softmax
+      and not native_layout
       and config.max_logit_const is None
       and max_logit_value is None
       and sinks is None
@@ -1621,6 +2224,16 @@ def _splash_attention_forward(
   kv_steps = kv_seq_len // bkv
   q_heads_per_kv_head = num_q_heads // num_kv_heads
   dynamic_grid = mask_info.active_rows is not None
+  in_kernel_cs = (
+      config.use_cauchy_schwarz_softmax
+      and sinks is None
+      and max_logit_value is None
+      and dynamic_grid
+      and mask_info.block_mask is not None
+      and mask_info.block_mask.ndim == 1
+      and mask_info.partial_mask_blocks is None
+      and config.attn_logits_soft_cap is None
+  )
 
   if segment_ids is not None:
     assert isinstance(segment_ids.q, jax.Array)  # for pytype
@@ -1743,18 +2356,31 @@ def _splash_attention_forward(
     )
     in_specs += [q_spec, kv_spec]
   elif segment_ids is not None:
-    in_specs += [
-        pl.BlockSpec((bq, NUM_LANES), q_segment_ids_index_map),
-        pl.BlockSpec(
-            (kv_window(NUM_SUBLANES), kv_window(bkv)), kv_segment_ids_index_map
-        ),
-    ]
-    q_segment_ids = jax.lax.broadcast_in_dim(
-        segment_ids.q, (q_seq_len, NUM_LANES), (0,)
-    )
-    kv_segment_ids = jax.lax.broadcast_in_dim(
-        segment_ids.kv, (NUM_SUBLANES, kv_seq_len), (1,)
-    )
+    if native_layout:
+      in_specs += [
+          pl.BlockSpec((NUM_SUBLANES, bq), unravel(lambda h, i, j: (0, i))),
+          pl.BlockSpec((NUM_SUBLANES, bkv), kv_segment_ids_index_map),
+      ]
+      q_segment_ids = jax.lax.broadcast_in_dim(
+          segment_ids.q, (NUM_SUBLANES, q_seq_len), (1,)
+      )
+      kv_segment_ids = jax.lax.broadcast_in_dim(
+          segment_ids.kv, (NUM_SUBLANES, kv_seq_len), (1,)
+      )
+    else:
+      in_specs += [
+          pl.BlockSpec((bq, NUM_LANES), q_segment_ids_index_map),
+          pl.BlockSpec(
+              (kv_window(NUM_SUBLANES), kv_window(bkv)),
+              kv_segment_ids_index_map,
+          ),
+      ]
+      q_segment_ids = jax.lax.broadcast_in_dim(
+          segment_ids.q, (q_seq_len, NUM_LANES), (0,)
+      )
+      kv_segment_ids = jax.lax.broadcast_in_dim(
+          segment_ids.kv, (NUM_SUBLANES, kv_seq_len), (1,)
+      )
   else:
     in_specs += [None, None]
     q_segment_ids = kv_segment_ids = None
@@ -1797,15 +2423,141 @@ def _splash_attention_forward(
         max_logit_value.astype(jnp.float32)[None, :],
         (NUM_SUBLANES, num_q_heads),
     )
-    in_specs += [
+    in_specs.append(
         pl.BlockSpec(
             (NUM_SUBLANES, num_q_heads),
             lambda *_: (0, 0),
             memory_space=pltpu.SMEM,
         )
-    ]
+    )
   else:
     in_specs.append(None)
+
+  kernel_name = get_kernel_name(
+      is_mqa=is_mqa,
+      save_residuals=save_residuals,
+      is_segmented=segment_ids is not None,
+      phase="fwd",
+  )
+
+  k_arranged = k if k_layout == QKVLayout.HEAD_DIM_MINOR else k.mT
+  cs_bound = None
+  cs_k_mean = None
+  cs_lse_shift = None
+  if in_kernel_cs:
+    cs_k_mean, k_max_norm_kv = _compute_active_kv_cs_stats_pallas(
+        k_arranged=k_arranged,
+        mask_info=mask_info,
+        kv_seq_len=kv_seq_len,
+        head_dim_qk=head_dim_qk,
+        num_kv_heads=num_kv_heads,
+        bkv=bkv,
+        k_layout=k_layout,
+        is_mqa=is_mqa,
+        kernel_name=kernel_name,
+        interpret=config.interpret,
+    )
+    if is_mqa:
+      k_max_norm_q = jnp.broadcast_to(k_max_norm_kv, (num_q_heads,))
+    elif num_kv_heads != num_q_heads:
+      k_max_norm_q = jnp.repeat(k_max_norm_kv, q_heads_per_kv_head, axis=0)
+    else:
+      k_max_norm_q = k_max_norm_kv
+    cs_bound = jnp.broadcast_to(
+        k_max_norm_q.astype(jnp.float32)[None, :], (NUM_SUBLANES, num_q_heads)
+    )
+    mean_tile = (
+        (NUM_SUBLANES, head_dim_qk)
+        if k_layout == QKVLayout.HEAD_DIM_MINOR
+        else (head_dim_qk, NUM_LANES)
+    )
+    in_specs += [
+        pl.BlockSpec(
+            (NUM_SUBLANES, num_q_heads),
+            lambda *_: (0, 0),
+            memory_space=pltpu.SMEM,
+        ),
+        pl.BlockSpec(
+            (None, *mean_tile),
+            lambda h, *_: (_div(h, q_heads_per_kv_head), 0, 0),
+        ),
+    ]
+  elif (
+      config.use_cauchy_schwarz_softmax
+      and sinks is None
+      and max_logit_value is None
+  ):
+    scale = 1.0 if config.softmax_scale is None else float(config.softmax_scale)
+    q_f32 = q.astype(jnp.float32)
+    k_f32 = k.astype(jnp.float32)
+    do_mean_center = config.attn_logits_soft_cap is None
+    if do_mean_center:
+      k_mean = jnp.mean(k_f32, axis=-2, keepdims=True)
+      k_centered = (k_f32 - k_mean).astype(k.dtype)
+      k_norm_src = k_centered.astype(jnp.float32)
+    else:
+      k_mean = None
+      k_centered = k
+      k_norm_src = k_f32
+
+    q_max_norm = jnp.max(jnp.linalg.norm(q_f32, axis=-1), axis=-1)
+    k_max_norm = jnp.max(jnp.linalg.norm(k_norm_src, axis=-1), axis=-1)
+    if is_mqa:
+      k_max_norm = jnp.broadcast_to(k_max_norm, (num_q_heads,))
+    elif num_kv_heads != num_q_heads:
+      k_max_norm = jnp.repeat(k_max_norm, q_heads_per_kv_head, axis=0)
+
+    safety_margin = 1.005
+    head_max_bound = (scale * safety_margin) * q_max_norm * k_max_norm
+    eligible = head_max_bound <= config.cauchy_schwarz_max_bound
+
+    if do_mean_center:
+      if is_mqa:
+        kv_use_centered = jnp.all(eligible)
+        k = jnp.where(kv_use_centered, k_centered, k)
+        q_use_centered = jnp.broadcast_to(kv_use_centered, (num_q_heads,))
+      elif num_kv_heads != num_q_heads:
+        kv_use_centered = jnp.all(
+            eligible.reshape(num_kv_heads, q_heads_per_kv_head), axis=-1
+        )
+        k = jnp.where(kv_use_centered[:, None, None], k_centered, k)
+        q_use_centered = jnp.repeat(kv_use_centered, q_heads_per_kv_head)
+      else:
+        k = jnp.where(eligible[:, None, None], k_centered, k)
+        q_use_centered = eligible
+      eligible = eligible & q_use_centered
+
+      if save_residuals:
+        if is_mqa:
+          k_mean_q = jnp.broadcast_to(k_mean, (num_q_heads, head_dim_qk))
+        elif num_kv_heads != num_q_heads:
+          k_mean_q = jnp.repeat(k_mean[:, 0, :], q_heads_per_kv_head, axis=0)
+        else:
+          k_mean_q = k_mean[:, 0, :]
+        shift_scale = scale * (LOG2E if config.use_base2_exp else 1.0)
+        raw_shift = (
+            jnp.einsum("hqd,hd->hq", q_f32, k_mean_q) * shift_scale
+        ).astype(jnp.float32)
+        cs_lse_shift = jnp.where(q_use_centered[:, None], raw_shift, 0.0)
+
+    log_scale = LOG2E if config.use_base2_exp else 1.0
+    cs_bound_1d = jnp.where(
+        eligible, head_max_bound * log_scale, -1.0
+    ).astype(jnp.float32)
+    cs_bound = jnp.broadcast_to(
+        cs_bound_1d[None, :], (NUM_SUBLANES, num_q_heads)
+    )
+    in_specs += [
+        pl.BlockSpec(
+            (NUM_SUBLANES, num_q_heads),
+            lambda *_: (0, 0),
+            memory_space=pltpu.SMEM,
+        ),
+        None,
+    ]
+    k_arranged = k if k_layout == QKVLayout.HEAD_DIM_MINOR else k.mT
+  else:
+    in_specs += [None, None]
 
   out_shapes = [
       jax.ShapeDtypeStruct(
@@ -1861,12 +2613,6 @@ def _splash_attention_forward(
     out_shapes += [None, None, None]
     out_specs += [None, None, None]
 
-  kernel_name = get_kernel_name(
-      is_mqa=is_mqa,
-      save_residuals=save_residuals,
-      is_segmented=segment_ids is not None,
-      phase="fwd",
-  )
   metadata = {"xprof_metadata": json.dumps(dataclasses.asdict(config))}
 
   def _fwd_cost_estimate(
@@ -1923,6 +2669,31 @@ def _splash_attention_forward(
     grid = (num_q_heads, kv_steps * (q_seq_len // bq))
     is_empty_attention_block = False
 
+  scratch_shapes = [
+      pltpu.VMEM(
+          (NUM_SUBLANES, bq) if native_layout else (bq, NUM_LANES),
+          jnp.float32,
+      ),  # m_scratch
+      (
+          pltpu.VMEM(
+              (NUM_SUBLANES, bq) if native_layout else (bq, NUM_LANES),
+              jnp.float32,
+          )
+          if not pack_rowsum
+          else None
+      ),  # l_scratch
+      pltpu.VMEM(
+          (head_dim_v, bq)
+          if native_layout
+          else (bq, NUM_LANES if pack_rowsum else head_dim_v),
+          jnp.float32,
+      ),  # o_scratch
+  ]
+  if in_kernel_cs:
+    scratch_shapes += [
+        pltpu.VMEM((NUM_SUBLANES, NUM_LANES), jnp.float32),  # cs_bound_scratch
+    ]
+
   with jax.named_scope(kernel_name):
     all_out = pl.pallas_call(
         partial(
@@ -1939,6 +2710,7 @@ def _splash_attention_forward(
             config=config,
             mask_function=mask_function,
             native_layout=native_layout,
+            in_kernel_cs=in_kernel_cs,
             pack_rowsum=pack_rowsum,
             align_subtiles=align_subtiles,
         ),
@@ -1947,26 +2719,7 @@ def _splash_attention_forward(
             in_specs=in_specs,
             out_specs=out_specs,
             grid=grid,
-            scratch_shapes=[
-                pltpu.VMEM(
-                    (NUM_SUBLANES, bq)
-                    if native_layout
-                    else (bq, NUM_LANES),
-                    jnp.float32,
-                ),  # m_scratch
-                pltpu.VMEM(
-                    (NUM_SUBLANES, bq)
-                    if native_layout
-                    else (bq, NUM_LANES),
-                    jnp.float32,
-                ) if not pack_rowsum else None,  # l_scratch
-                pltpu.VMEM(
-                    (head_dim_v, bq)
-                    if native_layout
-                    else (bq, NUM_LANES if pack_rowsum else head_dim_v),
-                    jnp.float32,
-                ),  # o_scratch
-            ],
+            scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "arbitrary"),
@@ -1991,7 +2744,7 @@ def _splash_attention_forward(
         mask_info.block_mask,
         subtile_mask,
         q if q_layout == QKVLayout.HEAD_DIM_MINOR else q.mT,
-        k if k_layout == QKVLayout.HEAD_DIM_MINOR else k.mT,
+        k_arranged,
         v if v_layout == QKVLayout.HEAD_DIM_MINOR else v.mT,
         q_segment_ids,
         kv_segment_ids,
@@ -1999,6 +2752,8 @@ def _splash_attention_forward(
         mask_info.partial_mask_blocks,
         q_sequence,
         max_logit_value,
+        cs_bound,
+        cs_k_mean,
     )
   out, logsumexp, l_linear, max_logits = all_out
   if native_layout:
@@ -2040,6 +2795,12 @@ def _splash_attention_forward(
       logsumexp = max_logits + log(l)
       denominator = jnp.where(l == 0, 1.0, l)
       out = (out / denominator[..., None]).astype(out.dtype)
+
+    if cs_lse_shift is not None:
+      if logsumexp is not None:
+        logsumexp = logsumexp + cs_lse_shift
+      if max_logits is not None:
+        max_logits = max_logits + cs_lse_shift
   else:
     # If we're not saving residuals, then we can't fuse the reciprocal
     # out of the kernel.
