@@ -18,8 +18,17 @@
 
 import dataclasses
 from functools import partial  # pylint: disable=g-importing-member
+import os
 import pprint
 from typing import Any, Callable
+
+# Lock TPU to full frequency (DVFS P-state 7) before JAX/libtpu initializes,
+# unless the caller explicitly specifies xla_tpu_dvfs_p_state.
+_libtpu_init_args = os.environ.get("LIBTPU_INIT_ARGS", "")
+if "xla_tpu_dvfs_p_state" not in _libtpu_init_args:
+  os.environ["LIBTPU_INIT_ARGS"] = (
+      f"{_libtpu_init_args} --xla_tpu_dvfs_p_state=7".strip()
+  )
 
 from absl import app
 from absl import flags
@@ -29,6 +38,7 @@ import jax.numpy as jnp
 import numpy as np
 from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_kernel as splash
 from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_mask as mask_lib
+from tokamax.experimental.utils.tuning.tpu import splash_segments
 import tune_jax
 
 
@@ -52,6 +62,48 @@ flags.DEFINE_bool(
     False,
     "Whether to only time Pallas kernels when tuning (no XLA work).",
 )
+flags.DEFINE_enum(
+    "segment_mode",
+    "none",
+    ["none", *splash_segments.CASES],
+    "Deterministic segment ID distribution.",
+)
+flags.DEFINE_enum(
+    "layout",
+    "all",
+    ["all", "head_dim_minor", "seq_minor"],
+    "QKV layout filter for tuning.",
+)
+flags.DEFINE_string(
+    "tiles",
+    "256,512,1024,2048,4096,8192",
+    "Comma-separated tile sizes to sweep for block_q/block_kv/block_kv_compute.",
+)
+flags.DEFINE_string(
+    "block_q_tiles",
+    "",
+    "Optional comma-separated tile sizes for block_q (defaults to --tiles).",
+)
+flags.DEFINE_string(
+    "block_kv_tiles",
+    "",
+    "Optional comma-separated tile sizes for block_kv (defaults to --tiles).",
+)
+flags.DEFINE_string(
+    "block_kv_compute_tiles",
+    "",
+    "Optional comma-separated tile sizes for block_kv_compute (defaults to --tiles).",
+)
+flags.DEFINE_integer(
+    "fwd_vmem_limit_mib",
+    0,
+    "Optional forward VMEM limit in MiB (0 uses Mosaic default).",
+)
+flags.DEFINE_bool(
+    "use_cauchy_schwarz_softmax",
+    False,
+    "Whether to enable mean-centered Cauchy-Schwarz softmax.",
+)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -72,26 +124,43 @@ _mask_name_to_fn = {
 }
 
 
-def get_benchmark_func(mask, config, mode, mqa: bool) -> Callable:
+def get_benchmark_func(
+    mask, config, mode, mqa: bool, has_segment_ids: bool = False
+) -> Callable:
   config = dataclasses.replace(config, use_base2_exp=True)
   if mqa:
     kernel = splash.make_splash_mqa_single_device(mask, config=config)
 
     @jax.jit
-    def f(q, k, v):
+    def f(q, k, v, q_seg=None, kv_seg=None):
       q = q.reshape(q.shape[:-3] + (k.shape[-3], -1) + q.shape[-2:])
+      if has_segment_ids:
+        def _run_one(q_, k_, v_, qs_, kvs_):
+          seg = splash.SegmentIds(q=qs_, kv=kvs_)
+          return jax.vmap(
+              lambda qh, kh, vh: kernel(qh, kh, vh, segment_ids=seg),
+              in_axes=(0, 0, 0),
+          )(q_, k_, v_)
+        return jax.vmap(_run_one, in_axes=(0, 0, 0, 0, 0))(q, k, v, q_seg, kv_seg)
       kernel_ = jax.vmap(kernel, in_axes=(0, 0, 0))  # batch vmap
       kernel_ = jax.vmap(kernel_, in_axes=(0, 0, 0))  # mqa vmap
       return kernel_(q, k, v)
 
   else:
     kernel = splash.make_splash_mha_single_device(mask, config=config)
-    f = jax.jit(jax.vmap(kernel, in_axes=(0, 0, 0)))
+    if has_segment_ids:
+      @jax.jit
+      def f(q, k, v, q_seg, kv_seg):
+        def _run_one(q_, k_, v_, qs_, kvs_):
+          return kernel(q_, k_, v_, segment_ids=splash.SegmentIds(q=qs_, kv=kvs_))
+        return jax.vmap(_run_one, in_axes=(0, 0, 0, 0, 0))(q, k, v, q_seg, kv_seg)
+    else:
+      f = jax.jit(jax.vmap(kernel, in_axes=(0, 0, 0)))
 
   if mode == "fwd":
     return f
   if mode == "bwd":
-    return jax.grad(lambda q, k, v: f(q, k, v).mean(), argnums=(0, 1, 2))
+    return jax.grad(lambda *a: f(*a).mean(), argnums=(0, 1, 2))
   raise ValueError(f"Invalid mode: {mode}")
 
 
@@ -114,6 +183,7 @@ def run_benchmark(
     hyperparams_override: dict[str, Any] | None = None,
     event_filter_regex: str | None = None,
     num_samples: int = int(1e30),
+    segment_ids: tuple[jax.Array, jax.Array] | None = None,
 ):
   bmark_name = f"{name}_{mode}"
 
@@ -124,6 +194,8 @@ def run_benchmark(
   q = randn_init(k1, spec.q_shape, dtype=spec.dtype)
   k = randn_init(k2, spec.k_shape, dtype=spec.dtype)
   v = randn_init(k3, spec.v_shape, dtype=spec.dtype)
+  has_segment_ids = segment_ids is not None
+  call_args = (q, k, v, *segment_ids) if has_segment_ids else (q, k, v)
   # pick offset for causal masks for a "representative" slice of the causal
   # attention mask
   offset = (
@@ -148,6 +220,11 @@ def run_benchmark(
       mode: str,
       use_experimental_scheduler: bool,
   ):
+    vmem_limit_bytes = (
+        flags.FLAGS.fwd_vmem_limit_mib * 1024 * 1024
+        if flags.FLAGS.fwd_vmem_limit_mib > 0
+        else None
+    )
     config = splash.SplashConfig(
         block_q=block_q,
         block_kv=block_kv,
@@ -160,22 +237,41 @@ def run_benchmark(
         q_layout=q_layout,
         k_layout=k_layout,
         v_layout=v_layout,
+        fwd_vmem_limit_bytes=vmem_limit_bytes,
         use_experimental_scheduler=use_experimental_scheduler,
+        use_cauchy_schwarz_softmax=flags.FLAGS.use_cauchy_schwarz_softmax,
     )
 
     f = get_benchmark_func(
-        mask, config, mode, mqa=spec.q_shape[-3] != spec.k_shape[-3]
+        mask,
+        config,
+        mode,
+        mqa=spec.q_shape[-3] != spec.k_shape[-3],
+        has_segment_ids=has_segment_ids,
     )
     return f(*args)
 
   attention_fn = partial(attention_fn, mask=mask, mode=mode)
 
-  tiles = [256, 512, 1024, 2048, 4096, 8192]
-  layouts = [QKVLayout.HEAD_DIM_MINOR, QKVLayout.SEQ_MINOR]
+  def _parse_tiles(raw: str, fallback: list[int]) -> list[int]:
+    if not raw.strip():
+      return fallback
+    return [int(t) for t in raw.split(",") if t.strip()]
+
+  tiles = [int(t) for t in flags.FLAGS.tiles.split(",") if t.strip()]
+  block_q_tiles = _parse_tiles(flags.FLAGS.block_q_tiles, tiles)
+  block_kv_tiles = _parse_tiles(flags.FLAGS.block_kv_tiles, tiles)
+  block_kv_compute_tiles = _parse_tiles(flags.FLAGS.block_kv_compute_tiles, tiles)
+  if flags.FLAGS.layout == "head_dim_minor":
+    layouts = [QKVLayout.HEAD_DIM_MINOR]
+  elif flags.FLAGS.layout == "seq_minor":
+    layouts = [QKVLayout.SEQ_MINOR]
+  else:
+    layouts = [QKVLayout.HEAD_DIM_MINOR, QKVLayout.SEQ_MINOR]
   hyperparams = {
-      "block_q": tiles,
-      "block_kv": tiles,
-      "block_kv_compute": tiles,
+      "block_q": block_q_tiles,
+      "block_kv": block_kv_tiles,
+      "block_kv_compute": block_kv_compute_tiles,
       "block_q_dkv": [None],
       "block_kv_dkv": [None],
       "block_kv_dkv_compute": [None],
@@ -221,12 +317,12 @@ def run_benchmark(
       event_filter_regex=event_filter_regex,
       sample_num=num_samples,
   )
-  tuned_splash(q, k, v)
+  tuned_splash( *call_args )
 
   # Collect an xprof trace using the best block sizes.
   with jax.profiler.trace("/tmp/splash_attention_benchmark"):
     for _ in range(3):
-      jax.block_until_ready(tuned_splash(q, k, v))
+      jax.block_until_ready(tuned_splash(*call_args))
 
   print("-------------------------------------------------------------------")
   print(f"Benchmarking [{bmark_name}]...")
@@ -279,6 +375,13 @@ def main(argv):
       dtype=jnp.dtype(dtype),
   )
 
+  segment_ids = splash_segments.make_segment_ids(
+      batch_size=bs,
+      q_seq_len=q_seq_len,
+      kv_seq_len=kv_seq_len,
+      segment_mode=flags.FLAGS.segment_mode,
+  )
+
   # always tune the fwd kernel to discover the optimal forward hyperparameters
   if mode == "fwd":
     run_benchmark(
@@ -288,6 +391,7 @@ def main(argv):
         collect_paccheto_trace=False,
         num_samples=flags.FLAGS.num_samples,
         event_filter_regex=event_filter_regex,
+        segment_ids=segment_ids,
     )
   elif mode == "bwd":
     # don't tune fwd only hyperparams
@@ -304,6 +408,7 @@ def main(argv):
         hyperparams_override=hyperparams_override,
         num_samples=flags.FLAGS.num_samples,
         event_filter_regex=event_filter_regex,
+        segment_ids=segment_ids,
     )
   elif mode == "combined":
     run_benchmark(
@@ -313,6 +418,7 @@ def main(argv):
         collect_paccheto_trace=False,
         num_samples=flags.FLAGS.num_samples,
         event_filter_regex=None,  # for combined select kernels only
+        segment_ids=segment_ids,
     )
 
 
