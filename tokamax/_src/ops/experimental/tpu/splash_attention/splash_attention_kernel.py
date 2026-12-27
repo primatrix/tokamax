@@ -232,6 +232,10 @@ class SplashConfig:
   softmax_scale: float | None = None
   # Keeping the forward KV loop rolled can reduce VMEM for large tiles.
   fwd_kv_unroll: bool = True
+  # Prune disjoint KV blocks and skip empty/full compute subtiles for 1D
+  # segment_ids in the forward pass. Defaults to off to preserve the legacy
+  # forward schedule until validated on full-model training.
+  fwd_segment_schedule: bool = False
   # Full-mask MHA with shared segment IDs. Uses three FP32 dQ slots.
   bwd_segment_schedule: bool = False
   # Drop idle KV rows from that schedule and alias zero-filled dK/dV.
@@ -261,6 +265,7 @@ class SplashConfig:
   # For online BF16 PV with spare lanes, carry the denominator inside O.
   fwd_pack_rowsum: bool = False
   # Align full-mask KV windows with the first live compute subtile.
+  # Requires fwd_segment_schedule=True and fwd_pack_rowsum=True.
   fwd_align_subtiles: bool = False
   # Unroll short live runs and peel masked boundaries of aligned windows.
   fwd_coalesce_subtiles: bool = False
@@ -397,6 +402,7 @@ def _apply_mask_and_soft_cap(
 ) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
   assert mask_ref is None or q_sequence_ref is None
   assert (q_sequence_ref is None) == (mask_function is None)
+  del mask_value  # Masked entries use -inf with safe_m_next / live-row guards.
 
   masks = []
   if has_partial_mask:
@@ -475,7 +481,9 @@ def _apply_mask_and_soft_cap(
   if masks:
     mask = functools.reduce(jnp.logical_and, masks)
     qk = cap_logits(qk)
-    qk = jnp.where(mask, qk, mask_value)
+    # Masked entries must have zero probability even when an entire query row
+    # is masked inside a live tile (a finite sentinel would give exp(m - m)=1).
+    qk = jnp.where(mask, qk, -jnp.inf)
   else:
     qk = cap_logits(qk)
   return qk
@@ -680,15 +688,15 @@ def flash_attention_kernel(
       m_scratch_ref[...] = jnp.where(
           cs_flag_vec[0, 0] >= 0.0,
           m_eff,
-          jnp.full_like(m_scratch_ref, mask_value),
+          jnp.full_like(m_scratch_ref, -jnp.inf),
       )
       l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
     elif cs_bound_ref is not None:
-      m_init_val = jnp.where(use_cs, cs_bound, mask_value)
+      m_init_val = jnp.where(use_cs, cs_bound, -jnp.inf)
       m_scratch_ref[...] = jnp.full_like(m_scratch_ref, m_init_val)
       l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
     elif sinks_ref is None and max_logit_estimate is None:
-      m_scratch_ref[...] = jnp.full_like(m_scratch_ref, mask_value)
+      m_scratch_ref[...] = jnp.full_like(m_scratch_ref, -jnp.inf)
       if not pack_rowsum:
         l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
     elif sinks_ref is None and max_logit_estimate is not None:
@@ -764,7 +772,7 @@ def flash_attention_kernel(
           else q_segment_ids_ref[:, :1].T
       )
       kv_ids = kv_segment_ids_ref[:1, window].T
-      logits = jnp.where(kv_ids == q_ids, logits, mask_value)
+      logits = jnp.where(kv_ids == q_ids, logits, -jnp.inf)
     exp = jnp.exp2 if config.use_base2_exp else jnp.exp
     bound = (
         m_scratch_ref[:1, :]
@@ -790,8 +798,9 @@ def flash_attention_kernel(
       l_prev = l_scratch_ref[...]
       m_curr = jnp.max(logits, axis=0, keepdims=True)
       m_next = jnp.maximum(m_prev, jnp.broadcast_to(m_curr, m_prev.shape))
-      probabilities = exp(logits - m_next[:1, :])
-      alpha = exp(m_prev - m_next)
+      safe_m_next = jnp.where(m_next == -jnp.inf, 0.0, m_next)
+      probabilities = exp(logits - safe_m_next[:1, :])
+      alpha = exp(m_prev - safe_m_next)
       if not fuse_pv_rowsum:
         current_l = jnp.sum(probabilities, axis=0, keepdims=True)
         l_next = jnp.broadcast_to(current_l, l_prev.shape) + alpha * l_prev
@@ -935,10 +944,15 @@ def flash_attention_kernel(
 
     exp = jnp.exp2 if config.use_base2_exp else jnp.exp
     if use_m_scratch_bound:
+      safe_m_next = None
       s_curr = exp(qk - jnp.tile(m_prev, (1, bkv_repeats)))
     elif not use_fixed:
-      s_curr = exp(qk - jnp.tile(m_next, (1, bkv_repeats)))
+      # Keep m_next == -inf in state for empty rows, using a finite shift here
+      # so masked probabilities and prior mass stay exactly zero without NaN.
+      safe_m_next = jnp.where(m_next == -jnp.inf, 0.0, m_next)
+      s_curr = exp(qk - jnp.tile(safe_m_next, (1, bkv_repeats)))
     else:
+      safe_m_next = None
       s_curr = exp(qk - bound)
     assert s_curr.shape == (bq, bkv_compute)
 
@@ -962,7 +976,7 @@ def flash_attention_kernel(
       if carry is not None and o_prev is None:
         # The packed denominator starts at zero along with the numerator.
         return m_next, None, pv
-      alpha = exp(m_prev - m_next)
+      alpha = exp(m_prev - safe_m_next)
       if carry is not None:
         return m_next, l_prev, alpha * o_prev + pv
       m_scratch_ref[...] = m_next
@@ -982,7 +996,7 @@ def flash_attention_kernel(
     else:
       l_curr = lax.broadcast_in_dim(s_curr.sum(axis=-1), l_prev.shape, (0,))
     if not use_fixed:
-      alpha = exp(m_prev - m_next)
+      alpha = exp(m_prev - safe_m_next)
       l_next = l_curr + alpha * l_prev
       if carry is None:
         m_scratch_ref[...], l_scratch_ref[...] = m_next, l_next
@@ -1327,7 +1341,7 @@ def flash_attention_kernel(
     if seed_first_group:
       @pl.when(seed)
       def _():
-        state = (jnp.full_like(m_scratch_ref, mask_value), None, None)
+        state = (jnp.full_like(m_scratch_ref, -jnp.inf), None, None)
         for t in range(8):
           state = body(t, state, apply_segment_mask=(t == 0))
         m_scratch_ref[...], o_scratch_ref[...] = state[0], state[2]
@@ -2129,7 +2143,8 @@ def _splash_attention_forward(
   kv_seq_len = k.shape[-2]
   kv_steps = kv_seq_len // bkv
   can_refine = (
-      segment_ids is not None
+      config.fwd_segment_schedule
+      and segment_ids is not None
       and segment_ids.q.ndim == 1
       and (mask_info.block_mask is None or mask_info.block_mask.ndim == 1)
   )
@@ -2776,7 +2791,7 @@ def _splash_attention_forward(
           max_logits[:, 0, :]
           if config.compact_stats_output
           else max_logits[..., 0],
-          mask_value,
+          -jnp.inf,
       )
 
     if fuse_reciprocal:
@@ -2785,13 +2800,14 @@ def _splash_attention_forward(
           logsumexp[:, 0, :]
           if config.compact_stats_output
           else logsumexp[..., 0],
-          mask_value,
+          -jnp.inf,
       )
     else:
       assert l_linear is not None
       log = jnp.log2 if config.use_base2_exp else jnp.log
 
       l = l_linear[:, 0, :] if config.compact_stats_output else l_linear[..., 0]
+      l = init_if_empty(l, 0.0)
       logsumexp = max_logits + log(l)
       denominator = jnp.where(l == 0, 1.0, l)
       out = (out / denominator[..., None]).astype(out.dtype)
@@ -3024,7 +3040,7 @@ def _flash_attention_dq_kernel(
         has_partial_mask=has_partial_mask,
     )
     exp = jnp.exp2 if config.use_base2_exp else jnp.exp
-    p = exp(qk - logsumexp)
+    p = exp(jnp.where(logsumexp == -jnp.inf, -jnp.inf, qk - logsumexp))
     dp_dims = (
         NT_DIM_NUMBERS if config.v_layout == HEAD_DIM_MINOR else NN_DIM_NUMBERS
     )
@@ -3338,18 +3354,18 @@ def _flash_attention_dkv_kernel(
     if packed_schedule and native_layout and config.bwd_fold_scale:
       q_ids = q_segment_ids_ref[:1, qs] if grouped else q_segment_ids_ref[:1, :]
       k_ids = kv_segment_ids_ref[:1, slice_k].T
-      # Keep the finite mask for unsafe live rows. Empty rows must have
-      # zero probability even when their IDs match. Select before subtracting
-      # LSE to avoid a second per-score predicate on the grouped path.
+      # Masked pairs and empty rows must always contribute zero probability,
+      # even if an extreme finite LSE is supplied directly. Select before
+      # subtracting LSE to avoid a second per-score predicate on the grouped
+      # path.
       live = logsumexp != -jnp.inf
       scaled = qk_uncapped * jnp.float32(config.softmax_scale * LOG2E)
       if grouped:
-        scores = jnp.where(q_ids == k_ids, scaled, mask_value)
+        scores = jnp.where(q_ids == k_ids, scaled, -jnp.inf)
         p = jnp.exp2(scores - jnp.where(live, logsumexp, jnp.inf))
       else:
         shifted = scaled - logsumexp
-        masked = jnp.where(live, mask_value - logsumexp, -jnp.inf)
-        p = jnp.exp2(jnp.where((q_ids == k_ids) & live, shifted, masked))
+        p = jnp.exp2(jnp.where((q_ids == k_ids) & live, shifted, -jnp.inf))
     else:
       if config.softmax_scale is not None:
         if config.use_base2_exp and config.combine_log2_scale:
@@ -4044,6 +4060,16 @@ def _splash_attention_bwd_dkv(
   dq_reduction_steps = 3 if segment_schedule else config.dq_reduction_steps
   if not dynamic_grid and kv_steps <= 3 and dq_reduction_steps == 3:
     dq_reduction_steps = None
+  if (
+      config.interpret
+      and dq_reduction_steps == 3
+      and getattr(jax, "__version_info__", (0, 0, 0)) < (0, 12, 1)
+  ):
+    raise ValueError(
+        "dq_reduction_steps=3 (including bwd_segment_schedule=True) with "
+        "interpret=True requires JAX >= 0.12.1 due to an older Pallas "
+        f"interpreter aliasing bug (found JAX {jax.__version__})."
+    )
 
   dq = dq_alias_spec = None
   dq_layout = (

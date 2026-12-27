@@ -113,6 +113,7 @@ def test_double_window_keeps_forward_groups_and_segment_ids(case, width):
         block_q=128, block_kv=width * 128, block_kv_compute=128,
         k_layout=bench.sk.QKVLayout.SEQ_MINOR,
         v_layout=bench.sk.QKVLayout.SEQ_MINOR,
+        fwd_segment_schedule=True,
         fwd_pack_rowsum=True, fwd_align_subtiles=True, fwd_coalesce_subtiles=True,
     )
     ids = bench._segments(case, cfg, 128, 8192)

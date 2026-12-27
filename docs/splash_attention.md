@@ -1,8 +1,9 @@
 ## Splash Attention
 
-Splash Attention is an experimental TPU op in Tokamax. The forward schedule
-reuses packed subtile states for shared one-dimensional segment IDs. The new
-configuration options below control the forward and fused backward passes.
+Splash Attention is an experimental TPU op in Tokamax. Opt-in configuration
+options below control the segmented forward schedule and fused backward passes
+(all default to `False` so existing callers keep the legacy forward and
+backward paths unless explicitly enabled).
 
 For the current v7x kernel, see the [matched issue budgets](#mixed-ids-what-prevents-90)
 for forward and backward. The measurements below also include earlier
@@ -13,7 +14,8 @@ variants; compare only rows with the same mapping and clock convention.
 The following configuration was tested with Q `[8, 32768, 72]` and K/V
 `[8, 1048576, 72]` in BF16 on one logical v7x device. It keeps the public
 `kernel(q, k, v, segment_ids)` interface and the online softmax forward path.
-The six new backward options and `fwd_pv_rowsum` default to `False`.
+`fwd_segment_schedule`, the six new backward options, and `fwd_pv_rowsum` all
+default to `False`.
 
 ```python
 from tokamax._src.ops.experimental.tpu.splash_attention import splash_attention_kernel as sk
@@ -24,6 +26,7 @@ config = sk.SplashConfig(
     block_q_dkv=1024, block_kv_dkv=8192, block_kv_dkv_compute=1024,
     q_layout=layout, k_layout=layout, v_layout=layout,
     softmax_scale=72**-0.5, combine_log2_scale=True,
+    fwd_segment_schedule=True,
     bwd_segment_schedule=True, bwd_compact_rows=True,
     bwd_skip_disjoint_subtiles=True, bwd_scale_after_dot=True,
     bwd_defer_transpose=True, bwd_fold_scale=True,
@@ -32,6 +35,10 @@ kernel = sk.make_splash_mha_single_device(
     sk.mask_lib.FullMask((32768, 1048576)), config=config
 )
 ```
+
+* `fwd_segment_schedule` enables device-side KV block pruning and 3-way subtile
+  skipping for shared one-dimensional segment IDs in the forward pass. Defaults
+  to `False`.
 
 * `bwd_segment_schedule` builds a KV-major grid on the device for full-mask
   MHA with the default mask value. Three FP32 dQ slots rotate across KV rows.
@@ -1110,8 +1117,8 @@ therefore remains opt-in and does not claim the 90% target.
 `fwd_align_subtiles` 将 KV DMA 起点移到首个有效计算子块的位置。只在外侧两个
 窗口均为空时移动，防止跨界丢失或重复计算。`fwd_coalesce_subtiles` 将连续
 子块按 8、4、2、1 分组，按 KV 原顺序更新在线 softmax。两个选项默认关闭。
-这条路径要求 FullMask、共享一维 segment ID、MHA、sequence-minor K/V 和
-`fwd_pack_rowsum`。不满足条件时沿用原调度。
+这条路径要求 FullMask、共享一维 segment ID、MHA、sequence-minor K/V、
+`fwd_segment_schedule=True` 和 `fwd_pack_rowsum=True`。不满足条件时沿用原调度。
 
 每个子块用两位表示空、部分命中或完全命中。8 个子块时，状态位放在窗口
 索引的高 16 位。16 个子块时，状态单独占一个 int32，外层循环复用两次

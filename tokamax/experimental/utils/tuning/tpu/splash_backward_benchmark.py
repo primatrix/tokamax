@@ -214,7 +214,9 @@ def forward_tile_work(config, seg, *, dim=72):
   bq, bk, bc = config.block_q, config.block_kv, config.block_kv_compute
   width = bk // bc
   aligned = (
-      config.fwd_align_subtiles and config.fwd_pack_rowsum
+      config.fwd_segment_schedule
+      and config.fwd_align_subtiles
+      and config.fwd_pack_rowsum
       and config.max_logit_const is None and dim < sk.NUM_LANES
       and config.k_layout == config.v_layout == sk.QKVLayout.SEQ_MINOR
       and width in (8, 16, 32) and seg.kv.size // bc <= 4096
@@ -679,6 +681,10 @@ def main():
   )
   parser.add_argument("--diagnostics", action="store_true")
   parser.add_argument(
+      "--fwd-segment-schedule", action="store_true",
+      help="Enable opt-in forward 1D segment block pruning and subtile skipping.",
+  )
+  parser.add_argument(
       "--fwd-pv-rowsum", action="store_true",
       help="Use spare PV columns for the online denominator (changes rounding).",
   )
@@ -788,6 +794,7 @@ def main():
   compact_forward = args.fwd_pipeline or args.fwd_align_subtiles
   cfg = sk.SplashConfig(
       fwd_vmem_limit_bytes=args.fwd_vmem_mib * 1024**2 if args.fwd_vmem_mib else None,
+      fwd_segment_schedule=args.fwd_segment_schedule or args.fwd_align_subtiles,
       fwd_pv_rowsum=args.fwd_pv_rowsum,
       fwd_carry=args.fwd_pipeline,
       fwd_pack_rowsum=args.fwd_pack_rowsum,
