@@ -1051,3 +1051,97 @@ def test_paired_mxu_dkv_preserves_widths_and_tail():
   assert dv.shape == (1280, 128)
   assert dk.shape == (1280, 72)
   assert dv.dtype == dk.dtype == jnp.float32
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["cs_full_mask", "cs_dynamic_grid_1d", "align_subtiles_online"],
+)
+def test_fwd_segment_schedule_respects_partial_subtiles_with_segment_mask_on_partial_only(
+    case,
+):
+  shape = (256, 1024)
+  nq, nk = shape
+  arrays, ids = _inputs(nq, nk, 72, 72)
+  q, k, v, do = arrays
+  common = dict(
+      max_logit_const=None,
+      block_q=128,
+      block_kv=1024,
+      block_kv_compute=128,
+      block_q_dkv=128,
+      block_kv_dkv=256,
+      block_kv_dkv_compute=128,
+      q_layout=sk.QKVLayout.SEQ_MINOR,
+      k_layout=sk.QKVLayout.SEQ_MINOR,
+      v_layout=sk.QKVLayout.SEQ_MINOR,
+      use_base2_exp=True,
+      fwd_segment_schedule=True,
+      segment_mask_on_partial_only=True,
+      interpret=True,
+  )
+  if case == "align_subtiles_online":
+    cfg = _config(
+        72,
+        **common,
+        use_cauchy_schwarz_softmax=False,
+        fwd_pack_rowsum=True,
+        fwd_align_subtiles=True,
+        fwd_coalesce_subtiles=True,
+    )
+  else:
+    cfg = _config(
+        72,
+        **common,
+        use_cauchy_schwarz_softmax=True,
+        fwd_pv_rowsum=True,
+    )
+
+  expected, _, *derivatives = _oracle(
+      *arrays, ids, np.ones(shape, bool), cfg
+  )
+  if case == "cs_dynamic_grid_1d":
+    q_blocks = nq // cfg.block_q
+    rows = jnp.arange(q_blocks, dtype=jnp.int32)
+    cols = jnp.zeros((q_blocks,), dtype=jnp.int32)
+    block_mask = jnp.full((q_blocks,), 2, dtype=jnp.int8)
+    fwd_mask_info = sk.MaskInfo(
+        mask_next=None,
+        active_rows=rows,
+        active_cols=cols,
+        block_mask=block_mask,
+        num_active_blocks=jnp.asarray([q_blocks], dtype=jnp.int32),
+        partial_mask_blocks=None,
+        q_sequence=None,
+    )
+    out = sk._splash_attention_fwd(
+        fwd_mask_info=fwd_mask_info,
+        dkv_mask_info=None,
+        q=q,
+        k=k,
+        v=v,
+        segment_ids=ids,
+        sinks=None,
+        save_residuals=False,
+        mask_value=sk.base.DEFAULT_MASK_VALUE,
+        is_mqa=False,
+        config=cfg,
+        mask_function=None,
+        fwd_mask_sparsity=0.0,
+        dkv_mask_sparsity=0.0,
+    )[0]
+    err = np.linalg.norm(np.asarray(out, np.float64) - expected)
+    assert err < 0.01 * np.linalg.norm(expected), (
+        f"{case}: rel_l2={err / np.linalg.norm(expected):.4f}"
+    )
+  else:
+    kernel = sk.make_splash_mha_single_device(
+        sk.mask_lib.FullMask(shape), config=cfg
+    )
+    out, pb = jax.vjp(lambda a, b, c: kernel(a, b, c, ids), q, k, v)
+    grads = pb(do)
+    for actual, reference in zip((out, *grads), (expected, *derivatives)):
+      err = np.linalg.norm(np.asarray(actual, np.float64) - reference)
+      assert err < 0.01 * np.linalg.norm(reference), (
+          f"{case}: rel_l2={err / np.linalg.norm(reference):.4f}"
+      )

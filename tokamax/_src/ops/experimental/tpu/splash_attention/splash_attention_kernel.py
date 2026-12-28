@@ -764,7 +764,10 @@ def flash_attention_kernel(
         if config.use_base2_exp:
           logits *= jnp.float32(LOG2E)
     if apply_segment_mask and (
-        not config.segment_mask_on_partial_only or has_partial_mask
+        subtile_mask_ref is not None
+        or align_subtiles
+        or not config.segment_mask_on_partial_only
+        or has_partial_mask
     ):
       q_ids = (
           q_segment_ids_ref[:1, :]
@@ -898,7 +901,10 @@ def flash_attention_kernel(
 
     assert qk.shape == (bq, bkv_compute)
     use_seg_mask = apply_segment_mask and (
-        not config.segment_mask_on_partial_only or has_partial_mask
+        subtile_mask_ref is not None
+        or align_subtiles
+        or not config.segment_mask_on_partial_only
+        or has_partial_mask
     )
     apply_mask_and_soft_cap = functools.partial(
         _apply_mask_and_soft_cap,
