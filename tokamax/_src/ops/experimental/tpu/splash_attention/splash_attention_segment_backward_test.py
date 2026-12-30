@@ -1188,39 +1188,58 @@ _EXPLICIT_ALL_OFF_FLAGS = dict(
 )
 
 _RELEASE_BASE_COMMIT = "2d3b6a34e06bb29c67afb86198c00a5a9899244e"
-_CACHED_RELEASE_BASE_SK = None
-_RELEASE_BASE_CHECKED = False
+_RELEASE_KERNEL_RELPATH = (
+    "tokamax/_src/ops/experimental/tpu/splash_attention/"
+    "splash_attention_kernel.py"
+)
+_CACHED_RELEASE_BASE: dict[str, tuple[str, object]] = {}
 
 
-def _maybe_load_release_base_kernel():
-  """Loads the pinned release/v0.2 kernel when git history is available."""
-  global _CACHED_RELEASE_BASE_SK, _RELEASE_BASE_CHECKED
-  if _RELEASE_BASE_CHECKED:
-    return _CACHED_RELEASE_BASE_SK
-  _RELEASE_BASE_CHECKED = True
+def _load_release_base_kernel(commit: str = _RELEASE_BASE_COMMIT):
+  """Loads the pinned release/v0.2 kernel and fails if it is unavailable."""
+  cached = _CACHED_RELEASE_BASE.get(commit)
+  if cached is not None:
+    return cached
   try:
+    resolved_sha = subprocess.check_output(
+        ["git", "rev-parse", "--verify", f"{commit}^{{commit}}"],
+        stderr=subprocess.PIPE,
+        text=True,
+    ).strip()
     src = subprocess.check_output(
-        [
-            "git",
-            "show",
-            f"{_RELEASE_BASE_COMMIT}:tokamax/_src/ops/experimental/tpu/splash_attention/splash_attention_kernel.py",
-        ],
-        stderr=subprocess.DEVNULL,
+        ["git", "show", f"{resolved_sha}:{_RELEASE_KERNEL_RELPATH}"],
+        stderr=subprocess.PIPE,
         text=True,
     )
-  except (OSError, subprocess.CalledProcessError):
-    return None
+  except (OSError, subprocess.CalledProcessError) as exc:
+    stderr = getattr(exc, "stderr", "")
+    raise RuntimeError(
+        f"Failed to load mandatory release baseline {commit}:"
+        f"{_RELEASE_KERNEL_RELPATH}. Ensure CI fetches the pinned base commit"
+        f" before running legacy differential tests. Details: {stderr or exc}"
+    ) from exc
   with tempfile.TemporaryDirectory() as tmpdir:
     path = f"{tmpdir}/release_base_splash_kernel.py"
     with open(path, "w") as f:
       f.write(src)
     spec = importlib.util.spec_from_file_location(
-        "_release_base_splash_kernel", path
+        f"_release_base_splash_kernel_{resolved_sha[:8]}", path
     )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    _CACHED_RELEASE_BASE_SK = mod
-    return mod
+  _CACHED_RELEASE_BASE[commit] = (resolved_sha, mod)
+  print(
+      f"[release-diff] loaded pinned base_sha={resolved_sha} "
+      f"file={_RELEASE_KERNEL_RELPATH}",
+      flush=True,
+  )
+  return resolved_sha, mod
+
+
+def test_release_base_loader_fails_when_commit_missing():
+  """Missing pinned release baseline must fail CI rather than silently skip."""
+  with pytest.raises(RuntimeError, match="Failed to load mandatory release"):
+    _load_release_base_kernel("0000000000000000000000000000000000000000")
 
 
 def _finite_mask_oracle(q, k, v, do, ids, cfg, mask_value):
@@ -1306,6 +1325,8 @@ def test_legacy_all_off_preserves_finite_mask_value():
       jnp.asarray(([2, 1] * 512), jnp.int32),
   )
 
+  base_sha, base_sk = _load_release_base_kernel()
+
   # Deterministic mixed-row regression (mask_value = -1, -2, and default).
   q0 = jnp.zeros((2, 128, 72), jnp.bfloat16)
   k0 = jnp.zeros((2, 1024, 72), jnp.bfloat16)
@@ -1333,9 +1354,19 @@ def test_legacy_all_off_preserves_finite_mask_value():
         ids,
         mv,
     )
+    ref_base = _run_mha_vjp(
+        base_sk, mask, base_sk.SplashConfig(**base_kw), q0, k0, v0, do0, ids, mv
+    )
     for key in omitted:
       np.testing.assert_array_equal(omitted[key], explicit[key])
+      np.testing.assert_array_equal(omitted[key], ref_base[key])
     np.testing.assert_allclose(omitted["O"], expected_val, atol=1e-6, rtol=0)
+    print(
+        f"[release-diff] PASS base_sha={base_sha} case=deterministic_mixed_row"
+        f" mask_value={mv} modes=(omitted,explicit_off)"
+        f" tensors={tuple(ref_base.keys())}",
+        flush=True,
+    )
 
   # Random no-empty-rows regression comparing O, LSE, and dQ/dK/dV.
   rng = np.random.default_rng(37)
@@ -1344,7 +1375,6 @@ def test_legacy_all_off_preserves_finite_mask_value():
   v = jnp.asarray(0.2 * rng.standard_normal((2, 1024, 72)), jnp.bfloat16)
   do = jnp.asarray(0.2 * rng.standard_normal((2, 128, 72)), jnp.bfloat16)
 
-  base_sk = _maybe_load_release_base_kernel()
   for mv in (sk.base.DEFAULT_MASK_VALUE, -1.0):
     cfg_omitted = sk.SplashConfig(**base_kw)
     omitted = _run_mha_vjp(sk, mask, cfg_omitted, q, k, v, do, ids, mv)
@@ -1365,12 +1395,17 @@ def test_legacy_all_off_preserves_finite_mask_value():
       ref = oracle[key]
       err = np.linalg.norm(omitted[key].astype(np.float64) - ref)
       assert err < 0.01 * max(np.linalg.norm(ref), 1e-6), f"mv={mv} {key}"
-    if base_sk is not None:
-      ref_base = _run_mha_vjp(
-          base_sk, mask, base_sk.SplashConfig(**base_kw), q, k, v, do, ids, mv
-      )
-      for key in ref_base:
-        np.testing.assert_array_equal(omitted[key], ref_base[key])
+    ref_base = _run_mha_vjp(
+        base_sk, mask, base_sk.SplashConfig(**base_kw), q, k, v, do, ids, mv
+    )
+    for key in ref_base:
+      np.testing.assert_array_equal(omitted[key], ref_base[key])
+    print(
+        f"[release-diff] PASS base_sha={base_sha} case=random_no_empty"
+        f" mask_value={mv} modes=(omitted,explicit_off)"
+        f" tensors={tuple(ref_base.keys())}",
+        flush=True,
+    )
 
   # Native layout (max_logit_const=0.0) with finite mask_value=-1.
   native_kw = dict(
@@ -1411,26 +1446,31 @@ def test_legacy_all_off_preserves_finite_mask_value():
     ref = nat_oracle[key]
     err = np.linalg.norm(nat_omitted[key].astype(np.float64) - ref)
     assert err < 0.01 * max(np.linalg.norm(ref), 1e-6), f"native {key}"
-  if base_sk is not None:
-    base_nat_kw = {
-        **native_kw,
-        "q_layout": base_sk.QKVLayout.SEQ_MINOR,
-        "k_layout": base_sk.QKVLayout.SEQ_MINOR,
-        "v_layout": base_sk.QKVLayout.SEQ_MINOR,
-    }
-    ref_nat = _run_mha_vjp(
-        base_sk,
-        mask,
-        base_sk.SplashConfig(**base_nat_kw),
-        q,
-        k,
-        v,
-        do,
-        ids,
-        -1.0,
-    )
-    for key in ref_nat:
-      np.testing.assert_array_equal(nat_omitted[key], ref_nat[key])
+  base_nat_kw = {
+      **native_kw,
+      "q_layout": base_sk.QKVLayout.SEQ_MINOR,
+      "k_layout": base_sk.QKVLayout.SEQ_MINOR,
+      "v_layout": base_sk.QKVLayout.SEQ_MINOR,
+  }
+  ref_nat = _run_mha_vjp(
+      base_sk,
+      mask,
+      base_sk.SplashConfig(**base_nat_kw),
+      q,
+      k,
+      v,
+      do,
+      ids,
+      -1.0,
+  )
+  for key in ref_nat:
+    np.testing.assert_array_equal(nat_omitted[key], ref_nat[key])
+  print(
+      f"[release-diff] PASS base_sha={base_sha} case=native_max_logit_0"
+      f" mask_value=-1.0 modes=(omitted,explicit_off)"
+      f" tensors={tuple(ref_nat.keys())}",
+      flush=True,
+  )
 
   # Enabling segment schedules with an explicit finite mask_value must not
   # prune blocks or discard mask_value.
@@ -1458,7 +1498,7 @@ def test_legacy_all_off_preserves_finite_mask_value():
 def test_legacy_all_off_matches_release_base_suite(case):
   """Differential check for omitted and explicitly disabled flags vs release."""
   interpret = jax.default_backend() == "cpu"
-  base_sk = _maybe_load_release_base_kernel()
+  base_sha, base_sk = _load_release_base_kernel()
   mv = sk.base.DEFAULT_MASK_VALUE
 
   if case in ("dense", "packed_mixed"):
@@ -1567,15 +1607,19 @@ def test_legacy_all_off_matches_release_base_suite(case):
       err = np.linalg.norm(omitted[key].astype(np.float64) - ref)
       assert err < 0.01 * max(np.linalg.norm(ref), 1e-6), f"{case} {key}"
 
-  if base_sk is not None:
-    base_cfg_kw = dict(cfg_kw)
-    for layout_key in ("q_layout", "k_layout", "v_layout"):
-      if layout_key in base_cfg_kw:
-        base_cfg_kw[layout_key] = getattr(
-            base_sk.QKVLayout, base_cfg_kw[layout_key].name
-        )
-    ref_base = _run_mha_vjp(
-        base_sk, mask, base_sk.SplashConfig(**base_cfg_kw), q, k, v, do, ids, mv
-    )
-    for key in ref_base:
-      np.testing.assert_array_equal(omitted[key], ref_base[key])
+  base_cfg_kw = dict(cfg_kw)
+  for layout_key in ("q_layout", "k_layout", "v_layout"):
+    if layout_key in base_cfg_kw:
+      base_cfg_kw[layout_key] = getattr(
+          base_sk.QKVLayout, base_cfg_kw[layout_key].name
+      )
+  ref_base = _run_mha_vjp(
+      base_sk, mask, base_sk.SplashConfig(**base_cfg_kw), q, k, v, do, ids, mv
+  )
+  for key in ref_base:
+    np.testing.assert_array_equal(omitted[key], ref_base[key])
+  print(
+      f"[release-diff] PASS base_sha={base_sha} case={case}"
+      f" modes=(omitted,explicit_off) tensors={tuple(ref_base.keys())}",
+      flush=True,
+  )
