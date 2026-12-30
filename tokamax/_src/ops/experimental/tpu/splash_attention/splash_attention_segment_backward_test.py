@@ -15,7 +15,10 @@
 
 """Runtime KV-major scheduling and fused pullback against a dense FP64 oracle."""
 
+import importlib.util
 import math
+import subprocess
+import tempfile
 
 import jax
 import jax.numpy as jnp
@@ -411,7 +414,7 @@ def test_no_matching_ids_zero_all_gradients(n):
 
 @pytest.mark.parametrize(
     "variant",
-    ["baseline", "baseline_unfused", "packed_aligned", "native", "carry", "cs"],
+    ["schedule_only", "schedule_unfused", "packed_aligned", "carry", "cs"],
 )
 def test_fully_masked_query_in_live_tile_zero_output_and_gradients(variant):
   shape = (128, 1024)
@@ -424,7 +427,7 @@ def test_fully_masked_query_in_live_tile_zero_output_and_gradients(variant):
       jnp.ones(q_len, jnp.int32).at[0].set(2),
       jnp.ones(kv_len, jnp.int32),
   )
-  if variant in ("baseline", "baseline_unfused"):
+  if variant in ("schedule_only", "schedule_unfused"):
     config = sk.SplashConfig(
         block_q=128,
         block_kv=1024,
@@ -433,20 +436,10 @@ def test_fully_masked_query_in_live_tile_zero_output_and_gradients(variant):
         block_kv_dkv=1024,
         block_kv_dkv_compute=128,
         max_logit_const=None,
-        fuse_reciprocal=variant == "baseline",
+        fuse_reciprocal=variant == "schedule_only",
+        fwd_segment_schedule=True,
+        bwd_segment_schedule=True,
         interpret=jax.default_backend() == "cpu",
-    )
-  elif variant == "native":
-    config = _config(
-        dim,
-        max_logit_const=None,
-        block_kv=1024,
-        block_kv_compute=128,
-        block_kv_dkv=1024,
-        block_kv_dkv_compute=128,
-        q_layout=sk.QKVLayout.SEQ_MINOR,
-        k_layout=sk.QKVLayout.SEQ_MINOR,
-        v_layout=sk.QKVLayout.SEQ_MINOR,
     )
   else:
     config = _config(
@@ -642,6 +635,33 @@ def test_dq_reduction_steps_interpret_guard(monkeypatch):
   _, pb = jax.vjp(lambda q, k, v: kernel(q, k, v, ids), q, k, v)
   with pytest.raises(ValueError, match="JAX >= 0.12.1"):
     pb(do)
+
+  # Existing callers with new schedules disabled must not raise even with
+  # explicit dq_reduction_steps=3 and >= 4 KV tiles under interpret=True.
+  for extra in ({}, _EXPLICIT_ALL_OFF_FLAGS):
+    legacy_cfg = sk.SplashConfig(
+        block_q=128,
+        block_kv=1024,
+        block_kv_compute=128,
+        block_q_dkv=128,
+        block_kv_dkv=128,
+        block_kv_dkv_compute=128,
+        dq_reduction_steps=3,
+        softmax_scale=72**-0.5,
+        use_base2_exp=False,
+        interpret=True,
+        **extra,
+    )
+    legacy_kernel = sk.make_splash_mha_single_device(
+        sk.mask_lib.FullMask(shape), config=legacy_cfg
+    )
+    _, legacy_pb = jax.vjp(
+        lambda q, k, v: legacy_kernel(q, k, v, ids), q, k, v
+    )
+    dq, dk, dv = legacy_pb(do)
+    assert np.all(np.isfinite(np.asarray(dq)))
+    assert np.all(np.isfinite(np.asarray(dk)))
+    assert np.all(np.isfinite(np.asarray(dv)))
 
 
 def test_range_overlap_with_holes_and_unsafe_lse():
@@ -1145,3 +1165,417 @@ def test_fwd_segment_schedule_respects_partial_subtiles_with_segment_mask_on_par
       assert err < 0.01 * np.linalg.norm(reference), (
           f"{case}: rel_l2={err / np.linalg.norm(reference):.4f}"
       )
+
+
+_EXPLICIT_ALL_OFF_FLAGS = dict(
+    fwd_segment_schedule=False,
+    bwd_segment_schedule=False,
+    bwd_compact_rows=False,
+    bwd_defer_transpose=False,
+    bwd_sort_segments=False,
+    bwd_fold_scale=False,
+    bwd_coalesce_subtiles=False,
+    fwd_pv_rowsum=False,
+    bwd_q_group_size=1,
+    bwd_mxu="auto",
+    enable_explicit_mxu=False,
+    fwd_carry=False,
+    fwd_q_layout=None,
+    fwd_pack_rowsum=False,
+    fwd_align_subtiles=False,
+    fwd_coalesce_subtiles=False,
+    use_cauchy_schwarz_softmax=False,
+)
+
+_RELEASE_BASE_COMMIT = "2d3b6a34e06bb29c67afb86198c00a5a9899244e"
+_CACHED_RELEASE_BASE_SK = None
+_RELEASE_BASE_CHECKED = False
+
+
+def _maybe_load_release_base_kernel():
+  """Loads the pinned release/v0.2 kernel when git history is available."""
+  global _CACHED_RELEASE_BASE_SK, _RELEASE_BASE_CHECKED
+  if _RELEASE_BASE_CHECKED:
+    return _CACHED_RELEASE_BASE_SK
+  _RELEASE_BASE_CHECKED = True
+  try:
+    src = subprocess.check_output(
+        [
+            "git",
+            "show",
+            f"{_RELEASE_BASE_COMMIT}:tokamax/_src/ops/experimental/tpu/splash_attention/splash_attention_kernel.py",
+        ],
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+  except (OSError, subprocess.CalledProcessError):
+    return None
+  with tempfile.TemporaryDirectory() as tmpdir:
+    path = f"{tmpdir}/release_base_splash_kernel.py"
+    with open(path, "w") as f:
+      f.write(src)
+    spec = importlib.util.spec_from_file_location(
+        "_release_base_splash_kernel", path
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _CACHED_RELEASE_BASE_SK = mod
+    return mod
+
+
+def _finite_mask_oracle(q, k, v, do, ids, cfg, mask_value):
+  """FP64 oracle honoring explicit finite mask_value semantics."""
+  q64 = np.asarray(q, np.float64)
+  k64 = np.asarray(k, np.float64)
+  v64 = np.asarray(v, np.float64)
+  do64 = np.asarray(do, np.float64)
+  scale = 1.0 if cfg.softmax_scale is None else float(cfg.softmax_scale)
+  logits = np.einsum("hqd,hkd->hqk", q64, k64) * scale
+  if cfg.use_base2_exp:
+    logits = logits * sk.LOG2E
+  if ids is not None:
+    mask = np.asarray(ids.q)[:, None] == np.asarray(ids.kv)[None, :]
+    logits = np.where(mask[None, :, :], logits, float(mask_value))
+  if cfg.max_logit_const is not None:
+    m = np.full(
+        logits.shape[:-1] + (1,),
+        float(cfg.max_logit_const) * (sk.LOG2E if cfg.use_base2_exp else 1.0),
+        dtype=np.float64,
+    )
+  else:
+    m = np.max(logits, axis=-1, keepdims=True)
+  shifted = logits - m
+  p_unnorm = np.exp2(shifted) if cfg.use_base2_exp else np.exp(shifted)
+  l = np.sum(p_unnorm, axis=-1, keepdims=True)
+  p = p_unnorm / l
+  lse = (m + (np.log2(l) if cfg.use_base2_exp else np.log(l)))[..., 0]
+  max_out = m[..., 0]
+  if cfg.use_base2_exp:
+    lse = lse * sk.LOG2E_INV
+    max_out = max_out * sk.LOG2E_INV
+  out = np.einsum("hqk,hkd->hqd", p, v64)
+  dv = np.einsum("hqk,hqd->hkd", p, do64)
+  dp = np.einsum("hqd,hkd->hqk", do64, v64)
+  di = np.sum(do64 * out, axis=-1, keepdims=True)
+  ds = p * (dp - di) * scale
+  dq = np.einsum("hqk,hkd->hqd", ds, k64)
+  dk = np.einsum("hqk,hqd->hkd", ds, q64)
+  return {
+      "O": out,
+      "LSE": lse,
+      "MAX": max_out,
+      "dQ": dq,
+      "dK": dk,
+      "dV": dv,
+  }
+
+
+def _run_mha_vjp(sk_mod, mask, cfg, q, k, v, do, ids, mask_value):
+  kernel = sk_mod.make_splash_mha_single_device(
+      mask, config=cfg, mask_value=mask_value, save_residuals=True
+  )
+  (out, stats), pb = jax.vjp(lambda a, b, c: kernel(a, b, c, ids), q, k, v)
+  dq, dk, dv = pb((do, jax.tree.map(jnp.zeros_like, stats)))
+  return {
+      "O": np.asarray(out, np.float32),
+      "LSE": np.asarray(stats["logsumexp"], np.float32),
+      "MAX": np.asarray(stats["max_logits"], np.float32),
+      "dQ": np.asarray(dq, np.float32),
+      "dK": np.asarray(dk, np.float32),
+      "dV": np.asarray(dv, np.float32),
+  }
+
+
+def test_legacy_all_off_preserves_finite_mask_value():
+  """Preserves explicit finite mask_value on all-off and opt-in configs."""
+  interpret = jax.default_backend() == "cpu"
+  base_kw = dict(
+      block_q=128,
+      block_kv=1024,
+      block_kv_compute=128,
+      block_q_dkv=128,
+      block_kv_dkv=128,
+      block_kv_dkv_compute=128,
+      softmax_scale=72**-0.5,
+      use_base2_exp=False,
+      interpret=interpret,
+  )
+  mask = sk.mask_lib.FullMask((128, 1024))
+  ids = sk.SegmentIds(
+      jnp.ones(128, jnp.int32),
+      jnp.asarray(([2, 1] * 512), jnp.int32),
+  )
+
+  # Deterministic mixed-row regression (mask_value = -1, -2, and default).
+  q0 = jnp.zeros((2, 128, 72), jnp.bfloat16)
+  k0 = jnp.zeros((2, 1024, 72), jnp.bfloat16)
+  v0 = jnp.broadcast_to(
+      jnp.asarray(([1.0, 0.0] * 512), jnp.bfloat16)[None, :, None],
+      (2, 1024, 72),
+  )
+  do0 = jnp.ones((2, 128, 72), jnp.bfloat16)
+  for mv, expected_val in (
+      (-1.0, 0.26953125),
+      (-2.0, 0.119140625),
+      (sk.base.DEFAULT_MASK_VALUE, 0.0),
+  ):
+    omitted = _run_mha_vjp(
+        sk, mask, sk.SplashConfig(**base_kw), q0, k0, v0, do0, ids, mv
+    )
+    explicit = _run_mha_vjp(
+        sk,
+        mask,
+        sk.SplashConfig(**base_kw, **_EXPLICIT_ALL_OFF_FLAGS),
+        q0,
+        k0,
+        v0,
+        do0,
+        ids,
+        mv,
+    )
+    for key in omitted:
+      np.testing.assert_array_equal(omitted[key], explicit[key])
+    np.testing.assert_allclose(omitted["O"], expected_val, atol=1e-6, rtol=0)
+
+  # Random no-empty-rows regression comparing O, LSE, and dQ/dK/dV.
+  rng = np.random.default_rng(37)
+  q = jnp.asarray(0.2 * rng.standard_normal((2, 128, 72)), jnp.bfloat16)
+  k = jnp.asarray(0.2 * rng.standard_normal((2, 1024, 72)), jnp.bfloat16)
+  v = jnp.asarray(0.2 * rng.standard_normal((2, 1024, 72)), jnp.bfloat16)
+  do = jnp.asarray(0.2 * rng.standard_normal((2, 128, 72)), jnp.bfloat16)
+
+  base_sk = _maybe_load_release_base_kernel()
+  for mv in (sk.base.DEFAULT_MASK_VALUE, -1.0):
+    cfg_omitted = sk.SplashConfig(**base_kw)
+    omitted = _run_mha_vjp(sk, mask, cfg_omitted, q, k, v, do, ids, mv)
+    explicit = _run_mha_vjp(
+        sk,
+        mask,
+        sk.SplashConfig(**base_kw, **_EXPLICIT_ALL_OFF_FLAGS),
+        q,
+        k,
+        v,
+        do,
+        ids,
+        mv,
+    )
+    oracle = _finite_mask_oracle(q, k, v, do, ids, cfg_omitted, mv)
+    for key in omitted:
+      np.testing.assert_array_equal(omitted[key], explicit[key])
+      ref = oracle[key]
+      err = np.linalg.norm(omitted[key].astype(np.float64) - ref)
+      assert err < 0.01 * max(np.linalg.norm(ref), 1e-6), f"mv={mv} {key}"
+    if base_sk is not None:
+      ref_base = _run_mha_vjp(
+          base_sk, mask, base_sk.SplashConfig(**base_kw), q, k, v, do, ids, mv
+      )
+      for key in ref_base:
+        np.testing.assert_array_equal(omitted[key], ref_base[key])
+
+  # Native layout (max_logit_const=0.0) with finite mask_value=-1.
+  native_kw = dict(
+      block_q=128,
+      block_kv=1024,
+      block_kv_compute=128,
+      block_q_dkv=128,
+      block_kv_dkv=256,
+      block_kv_dkv_compute=128,
+      q_layout=sk.QKVLayout.SEQ_MINOR,
+      k_layout=sk.QKVLayout.SEQ_MINOR,
+      v_layout=sk.QKVLayout.SEQ_MINOR,
+      max_logit_const=0.0,
+      use_base2_exp=True,
+      combine_log2_scale=True,
+      softmax_scale=72**-0.5,
+      interpret=interpret,
+  )
+  nat_omitted = _run_mha_vjp(
+      sk, mask, sk.SplashConfig(**native_kw), q, k, v, do, ids, -1.0
+  )
+  nat_explicit = _run_mha_vjp(
+      sk,
+      mask,
+      sk.SplashConfig(**native_kw, **_EXPLICIT_ALL_OFF_FLAGS),
+      q,
+      k,
+      v,
+      do,
+      ids,
+      -1.0,
+  )
+  nat_oracle = _finite_mask_oracle(
+      q, k, v, do, ids, sk.SplashConfig(**native_kw), -1.0
+  )
+  for key in nat_omitted:
+    np.testing.assert_array_equal(nat_omitted[key], nat_explicit[key])
+    ref = nat_oracle[key]
+    err = np.linalg.norm(nat_omitted[key].astype(np.float64) - ref)
+    assert err < 0.01 * max(np.linalg.norm(ref), 1e-6), f"native {key}"
+  if base_sk is not None:
+    base_nat_kw = {
+        **native_kw,
+        "q_layout": base_sk.QKVLayout.SEQ_MINOR,
+        "k_layout": base_sk.QKVLayout.SEQ_MINOR,
+        "v_layout": base_sk.QKVLayout.SEQ_MINOR,
+    }
+    ref_nat = _run_mha_vjp(
+        base_sk,
+        mask,
+        base_sk.SplashConfig(**base_nat_kw),
+        q,
+        k,
+        v,
+        do,
+        ids,
+        -1.0,
+    )
+    for key in ref_nat:
+      np.testing.assert_array_equal(nat_omitted[key], ref_nat[key])
+
+  # Enabling segment schedules with an explicit finite mask_value must not
+  # prune blocks or discard mask_value.
+  sched_cfg = sk.SplashConfig(
+      **base_kw, fwd_segment_schedule=True, bwd_segment_schedule=True
+  )
+  sched_out = _run_mha_vjp(sk, mask, sched_cfg, q, k, v, do, ids, -1.0)
+  ref_neg1 = _run_mha_vjp(
+      sk, mask, sk.SplashConfig(**base_kw), q, k, v, do, ids, -1.0
+  )
+  for key in ref_neg1:
+    np.testing.assert_array_equal(sched_out[key], ref_neg1[key])
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "dense",
+        "packed_mixed",
+        "empty_query_fused",
+        "empty_query_unfused",
+        "maxtext_512_bwd4096",
+    ],
+)
+def test_legacy_all_off_matches_release_base_suite(case):
+  """Differential check for omitted and explicitly disabled flags vs release."""
+  interpret = jax.default_backend() == "cpu"
+  base_sk = _maybe_load_release_base_kernel()
+  mv = sk.base.DEFAULT_MASK_VALUE
+
+  if case in ("dense", "packed_mixed"):
+    rng = np.random.default_rng(37)
+    q = jnp.asarray(0.2 * rng.standard_normal((2, 128, 72)), jnp.bfloat16)
+    k = jnp.asarray(0.2 * rng.standard_normal((2, 1024, 72)), jnp.bfloat16)
+    v = jnp.asarray(0.2 * rng.standard_normal((2, 1024, 72)), jnp.bfloat16)
+    do = jnp.asarray(0.2 * rng.standard_normal((2, 128, 72)), jnp.bfloat16)
+    ids = (
+        None
+        if case == "dense"
+        else sk.SegmentIds(
+            jnp.ones(128, jnp.int32), jnp.asarray(([2, 1] * 512), jnp.int32)
+        )
+    )
+    mask = sk.mask_lib.FullMask((128, 1024))
+    cfg_kw = dict(
+        block_q=128,
+        block_kv=1024,
+        block_kv_compute=128,
+        block_q_dkv=128,
+        block_kv_dkv=128,
+        block_kv_dkv_compute=128,
+        softmax_scale=72**-0.5,
+        use_base2_exp=False,
+        interpret=interpret,
+    )
+  elif case in ("empty_query_fused", "empty_query_unfused"):
+    q = jnp.zeros((2, 128, 72), jnp.bfloat16)
+    k = jnp.zeros((2, 1024, 72), jnp.bfloat16)
+    v = jnp.ones((2, 1024, 72), jnp.bfloat16)
+    do = jnp.zeros((2, 128, 72), jnp.bfloat16).at[:, 0, :].set(1.0)
+    ids = sk.SegmentIds(
+        jnp.ones(128, jnp.int32).at[0].set(2),
+        jnp.ones(1024, jnp.int32),
+    )
+    mask = sk.mask_lib.FullMask((128, 1024))
+    cfg_kw = dict(
+        block_q=128,
+        block_kv=1024,
+        block_kv_compute=128,
+        block_q_dkv=128,
+        block_kv_dkv=128,
+        block_kv_dkv_compute=128,
+        softmax_scale=72**-0.5,
+        use_base2_exp=False,
+        fuse_reciprocal=case == "empty_query_fused",
+        interpret=interpret,
+    )
+  else:  # maxtext_512_bwd4096
+    rng = np.random.default_rng(13)
+    q = jnp.asarray(0.2 * rng.standard_normal((1, 1024, 72)), jnp.bfloat16)
+    k = jnp.asarray(0.2 * rng.standard_normal((1, 4096, 72)), jnp.bfloat16)
+    v = jnp.asarray(0.2 * rng.standard_normal((1, 4096, 72)), jnp.bfloat16)
+    do = jnp.asarray(0.2 * rng.standard_normal((1, 1024, 72)), jnp.bfloat16)
+    q_seg = jnp.concatenate(
+        [jnp.full(256, 1), jnp.full(256, 2), jnp.full(512, 3)]
+    ).astype(jnp.int32)
+    kv_seg = jnp.concatenate([
+        jnp.full(256, 1),
+        jnp.full(256, 2),
+        jnp.full(768, 3),
+        jnp.full(512, 4),
+        jnp.full(256, 1),
+        jnp.full(768, 2),
+        jnp.full(768, 5),
+        jnp.full(512, 3),
+    ]).astype(jnp.int32)
+    ids = sk.SegmentIds(q_seg, kv_seg)
+    mask = sk.mask_lib.FullMask((1024, 4096))
+    cfg_kw = dict(
+        block_q=512,
+        block_kv=512,
+        block_kv_compute=512,
+        block_q_dkv=1024,
+        block_kv_dkv=4096,
+        block_kv_dkv_compute=512,
+        q_layout=sk.QKVLayout.SEQ_MINOR,
+        k_layout=sk.QKVLayout.SEQ_MINOR,
+        v_layout=sk.QKVLayout.SEQ_MINOR,
+        use_base2_exp=True,
+        combine_log2_scale=True,
+        softmax_scale=72**-0.5,
+        segment_mask_on_partial_only=True,
+        interpret=interpret,
+    )
+
+  cfg_omitted = sk.SplashConfig(**cfg_kw)
+  cfg_explicit = sk.SplashConfig(**cfg_kw, **_EXPLICIT_ALL_OFF_FLAGS)
+  omitted = _run_mha_vjp(sk, mask, cfg_omitted, q, k, v, do, ids, mv)
+  explicit = _run_mha_vjp(sk, mask, cfg_explicit, q, k, v, do, ids, mv)
+  for key in omitted:
+    np.testing.assert_array_equal(omitted[key], explicit[key])
+
+  if case in ("empty_query_fused", "empty_query_unfused"):
+    # Legacy release behavior: finite mask_value yields O=1 and max|dV|=1 on
+    # a single masked query in a live tile, with finite LSE.
+    np.testing.assert_array_equal(omitted["O"][:, 0], 1.0)
+    np.testing.assert_array_equal(omitted["O"][:, 1:], 1.0)
+    assert np.all(np.isfinite(omitted["LSE"][:, 0]))
+    np.testing.assert_allclose(np.max(np.abs(omitted["dV"])), 1.0, atol=1e-6)
+  else:
+    oracle = _finite_mask_oracle(q, k, v, do, ids, cfg_omitted, mv)
+    for key in omitted:
+      ref = oracle[key]
+      err = np.linalg.norm(omitted[key].astype(np.float64) - ref)
+      assert err < 0.01 * max(np.linalg.norm(ref), 1e-6), f"{case} {key}"
+
+  if base_sk is not None:
+    base_cfg_kw = dict(cfg_kw)
+    for layout_key in ("q_layout", "k_layout", "v_layout"):
+      if layout_key in base_cfg_kw:
+        base_cfg_kw[layout_key] = getattr(
+            base_sk.QKVLayout, base_cfg_kw[layout_key].name
+        )
+    ref_base = _run_mha_vjp(
+        base_sk, mask, base_sk.SplashConfig(**base_cfg_kw), q, k, v, do, ids, mv
+    )
+    for key in ref_base:
+      np.testing.assert_array_equal(omitted[key], ref_base[key])

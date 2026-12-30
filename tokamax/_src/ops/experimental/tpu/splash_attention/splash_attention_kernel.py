@@ -337,6 +337,33 @@ class SplashConfig:
 to_i32 = lambda x: x.astype(jnp.int32)
 
 
+def _has_new_opt_flags(config: SplashConfig) -> bool:
+  """Returns whether any opt-in packed-MHA optimization is enabled."""
+  return bool(
+      config.fwd_segment_schedule
+      or config.fwd_pack_rowsum
+      or config.fwd_align_subtiles
+      or config.fwd_coalesce_subtiles
+      or config.fwd_carry
+      or config.fwd_pv_rowsum
+      or config.fwd_q_layout is not None
+      or config.use_cauchy_schwarz_softmax
+      or config.bwd_segment_schedule
+      or config.bwd_compact_rows
+      or config.bwd_defer_transpose
+      or config.bwd_sort_segments
+      or config.bwd_fold_scale
+      or config.bwd_coalesce_subtiles
+      or config.bwd_q_group_size != 1
+      or config.enable_explicit_mxu
+  )
+
+
+def _use_neg_inf_mask(config: SplashConfig, mask_value: float) -> bool:
+  """Uses -inf masking only on opt-in paths under the default mask sentinel."""
+  return _has_new_opt_flags(config) and mask_value == base.DEFAULT_MASK_VALUE
+
+
 def _use_native_layout(
     config,
     q,
@@ -399,10 +426,10 @@ def _apply_mask_and_soft_cap(
     mask_function=None,
     has_partial_mask: bool = False,
     kv_segment_ids_seq_minor: bool = False,
+    use_neg_inf_mask: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
   assert mask_ref is None or q_sequence_ref is None
   assert (q_sequence_ref is None) == (mask_function is None)
-  del mask_value  # Masked entries use -inf with safe_m_next / live-row guards.
 
   masks = []
   if has_partial_mask:
@@ -481,9 +508,10 @@ def _apply_mask_and_soft_cap(
   if masks:
     mask = functools.reduce(jnp.logical_and, masks)
     qk = cap_logits(qk)
-    # Masked entries must have zero probability even when an entire query row
-    # is masked inside a live tile (a finite sentinel would give exp(m - m)=1).
-    qk = jnp.where(mask, qk, -jnp.inf)
+    # On opt-in paths under the default sentinel, use -inf so a fully masked
+    # query inside a live tile keeps exact-zero probability (exp(m - m) != 1).
+    # On legacy all-off paths or explicit finite mask_value, preserve mask_value.
+    qk = jnp.where(mask, qk, -jnp.inf if use_neg_inf_mask else mask_value)
   else:
     qk = cap_logits(qk)
   return qk
@@ -562,6 +590,7 @@ def flash_attention_kernel(
   grid_idx = pl.program_id(1)
   h = pl.program_id(0)
 
+  use_neg_inf_mask = _use_neg_inf_mask(config, mask_value)
   groups_per_window = bkv // (8 * bkv_compute) if align_subtiles else 1
   should_run = True
   if align_subtiles:
@@ -696,7 +725,9 @@ def flash_attention_kernel(
       m_scratch_ref[...] = jnp.full_like(m_scratch_ref, m_init_val)
       l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
     elif sinks_ref is None and max_logit_estimate is None:
-      m_scratch_ref[...] = jnp.full_like(m_scratch_ref, -jnp.inf)
+      m_scratch_ref[...] = jnp.full_like(
+          m_scratch_ref, -jnp.inf if use_neg_inf_mask else mask_value
+      )
       if not pack_rowsum:
         l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
     elif sinks_ref is None and max_logit_estimate is not None:
@@ -775,7 +806,9 @@ def flash_attention_kernel(
           else q_segment_ids_ref[:, :1].T
       )
       kv_ids = kv_segment_ids_ref[:1, window].T
-      logits = jnp.where(kv_ids == q_ids, logits, -jnp.inf)
+      logits = jnp.where(
+          kv_ids == q_ids, logits, -jnp.inf if use_neg_inf_mask else mask_value
+      )
     exp = jnp.exp2 if config.use_base2_exp else jnp.exp
     bound = (
         m_scratch_ref[:1, :]
@@ -923,6 +956,7 @@ def flash_attention_kernel(
         bq=bq,
         mask_function=mask_function,
         has_partial_mask=has_partial_mask,
+        use_neg_inf_mask=use_neg_inf_mask,
     )
 
     qk = apply_mask_and_soft_cap()
@@ -953,9 +987,13 @@ def flash_attention_kernel(
       safe_m_next = None
       s_curr = exp(qk - jnp.tile(m_prev, (1, bkv_repeats)))
     elif not use_fixed:
-      # Keep m_next == -inf in state for empty rows, using a finite shift here
-      # so masked probabilities and prior mass stay exactly zero without NaN.
-      safe_m_next = jnp.where(m_next == -jnp.inf, 0.0, m_next)
+      # Keep m_next == -inf in state for empty rows on opt-in paths, using a
+      # finite shift here so masked probabilities stay zero without NaN.
+      safe_m_next = (
+          jnp.where(m_next == -jnp.inf, 0.0, m_next)
+          if use_neg_inf_mask
+          else m_next
+      )
       s_curr = exp(qk - jnp.tile(safe_m_next, (1, bkv_repeats)))
     else:
       safe_m_next = None
@@ -2148,11 +2186,13 @@ def _splash_attention_forward(
   save_max_logits = save_max_logits or not fuse_reciprocal
   kv_seq_len = k.shape[-2]
   kv_steps = kv_seq_len // bkv
+  use_neg_inf_mask = _use_neg_inf_mask(config, mask_value)
   can_refine = (
       config.fwd_segment_schedule
       and segment_ids is not None
       and segment_ids.q.ndim == 1
       and (mask_info.block_mask is None or mask_info.block_mask.ndim == 1)
+      and mask_value == base.DEFAULT_MASK_VALUE
   )
   # Static masks address the original physical windows. Leave them and
   # nonstandard layouts on their existing paths. The packed start is 12 bits.
@@ -2791,13 +2831,14 @@ def _splash_attention_forward(
 
   out = init_if_empty(out, 0.0)
 
+  empty_stat_value = -jnp.inf if use_neg_inf_mask else mask_value
   if save_residuals:
     if max_logits is not None:
       max_logits = init_if_empty(
           max_logits[:, 0, :]
           if config.compact_stats_output
           else max_logits[..., 0],
-          -jnp.inf,
+          empty_stat_value,
       )
 
     if fuse_reciprocal:
@@ -2806,14 +2847,15 @@ def _splash_attention_forward(
           logsumexp[:, 0, :]
           if config.compact_stats_output
           else logsumexp[..., 0],
-          -jnp.inf,
+          empty_stat_value,
       )
     else:
       assert l_linear is not None
       log = jnp.log2 if config.use_base2_exp else jnp.log
 
       l = l_linear[:, 0, :] if config.compact_stats_output else l_linear[..., 0]
-      l = init_if_empty(l, 0.0)
+      if use_neg_inf_mask:
+        l = init_if_empty(l, 0.0)
       logsumexp = max_logits + log(l)
       denominator = jnp.where(l == 0, 1.0, l)
       out = (out / denominator[..., None]).astype(out.dtype)
@@ -3031,6 +3073,7 @@ def _flash_attention_dq_kernel(
       if config.use_base2_exp:
         qk_uncapped *= jnp.float32(LOG2E)
 
+    use_neg_inf_mask = _use_neg_inf_mask(config, mask_value)
     qk = _apply_mask_and_soft_cap(
         qk_uncapped,
         mask_value,
@@ -3044,9 +3087,13 @@ def _flash_attention_dq_kernel(
         bq=bq,
         mask_function=mask_function,
         has_partial_mask=has_partial_mask,
+        use_neg_inf_mask=use_neg_inf_mask,
     )
     exp = jnp.exp2 if config.use_base2_exp else jnp.exp
-    p = exp(jnp.where(logsumexp == -jnp.inf, -jnp.inf, qk - logsumexp))
+    if use_neg_inf_mask:
+      p = exp(jnp.where(logsumexp == -jnp.inf, -jnp.inf, qk - logsumexp))
+    else:
+      p = exp(qk - logsumexp)
     dp_dims = (
         NT_DIM_NUMBERS if config.v_layout == HEAD_DIM_MINOR else NN_DIM_NUMBERS
     )
@@ -3399,6 +3446,7 @@ def _flash_attention_dkv_kernel(
           mask_function=mask_function,
           has_partial_mask=has_partial_mask,
           kv_segment_ids_seq_minor=native_layout,
+          use_neg_inf_mask=_use_neg_inf_mask(config, mask_value),
       )
       exp = jnp.exp2 if config.use_base2_exp else jnp.exp
       # A backward tile can mix empty and nonempty forward rows. Empty rows
@@ -4067,12 +4115,13 @@ def _splash_attention_bwd_dkv(
   if not dynamic_grid and kv_steps <= 3 and dq_reduction_steps == 3:
     dq_reduction_steps = None
   if (
-      config.interpret
+      segment_schedule
+      and config.interpret
       and dq_reduction_steps == 3
       and getattr(jax, "__version_info__", (0, 0, 0)) < (0, 12, 1)
   ):
     raise ValueError(
-        "dq_reduction_steps=3 (including bwd_segment_schedule=True) with "
+        "bwd_segment_schedule=True (dq_reduction_steps=3) with "
         "interpret=True requires JAX >= 0.12.1 due to an older Pallas "
         f"interpreter aliasing bug (found JAX {jax.__version__})."
     )

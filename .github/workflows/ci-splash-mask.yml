@@ -55,4 +55,4 @@ jobs:
         run: >-
           python -m pytest -q
           tokamax/_src/ops/experimental/tpu/splash_attention/splash_attention_segment_backward_test.py
-          -k "test_opt_in_gating_legacy_fallback_and_enabled_paths or test_fully_masked_query_in_live_tile_zero_output_and_gradients or test_dq_reduction_steps_interpret_guard or test_segment_backward or test_fwd_segment_schedule_respects_partial_subtiles_with_segment_mask_on_partial_only"
+          -k "test_opt_in_gating_legacy_fallback_and_enabled_paths or test_fully_masked_query_in_live_tile_zero_output_and_gradients or test_dq_reduction_steps_interpret_guard or test_segment_backward or test_fwd_segment_schedule_respects_partial_subtiles_with_segment_mask_on_partial_only or test_legacy_all_off_preserves_finite_mask_value or test_legacy_all_off_matches_release_base_suite"
