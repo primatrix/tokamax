@@ -1360,7 +1360,10 @@ def test_legacy_all_off_preserves_finite_mask_value():
     for key in omitted:
       np.testing.assert_array_equal(omitted[key], explicit[key])
       np.testing.assert_array_equal(omitted[key], ref_base[key])
-    np.testing.assert_allclose(omitted["O"], expected_val, atol=1e-6, rtol=0)
+    # Exact bitwise parity vs release baseline is asserted above. Allow 1-2 BF16
+    # ULPs for TPU hardware exp(-1)/exp(-2) rounding against the scalar value.
+    tol = 0.0 if expected_val == 0.0 else 4e-3
+    np.testing.assert_allclose(omitted["O"], expected_val, atol=tol, rtol=0)
     print(
         f"[release-diff] PASS base_sha={base_sha} case=deterministic_mixed_row"
         f" mask_value={mv} modes=(omitted,explicit_off)"
