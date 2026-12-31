@@ -137,24 +137,16 @@ def test_compacted_slots_rotate_across_large_gaps():
 
 
 @pytest.mark.parametrize("compute", [128, 256])
-@pytest.mark.parametrize("pv_rowsum", [False, True])
 @pytest.mark.parametrize("fwd_pipeline", [False, True])
-@pytest.mark.parametrize("pack_rowsum", [False, True])
-def test_online_forward_with_deferred_dkv_transpose(
-    compute, pv_rowsum, fwd_pipeline, pack_rowsum
-):
+def test_online_forward_with_deferred_dkv_transpose(compute, fwd_pipeline):
   shape = (256, 1024)
   arrays, ids = _inputs(*shape, 72, 96)
   q, k, v, do = arrays
   config = _config(
       72,
       max_logit_const=None,
-      fwd_segment_schedule=True,
-      fwd_pv_rowsum=pv_rowsum,
-      fwd_pack_rowsum=pack_rowsum,
       compact_stats_output=fwd_pipeline,
       omit_unused_max_logits=fwd_pipeline,
-      fwd_q_layout=(sk.QKVLayout.HEAD_DIM_MINOR if fwd_pipeline else None),
       use_experimental_scheduler=fwd_pipeline,
       block_kv_dkv_compute=compute,
       bwd_segment_schedule=True,
@@ -209,7 +201,7 @@ def test_no_matching_ids_zero_all_gradients(n):
 
 @pytest.mark.parametrize(
     "variant",
-    ["schedule_only", "schedule_unfused", "packed", "cs"],
+    ["fused", "unfused", "online"],
 )
 def test_fully_masked_query_in_live_tile_zero_output_and_gradients(variant):
   shape = (128, 1024)
@@ -222,7 +214,7 @@ def test_fully_masked_query_in_live_tile_zero_output_and_gradients(variant):
       jnp.ones(q_len, jnp.int32).at[0].set(2),
       jnp.ones(kv_len, jnp.int32),
   )
-  if variant in ("schedule_only", "schedule_unfused"):
+  if variant in ("fused", "unfused"):
     config = sk.SplashConfig(
         block_q=128,
         block_kv=1024,
@@ -231,8 +223,7 @@ def test_fully_masked_query_in_live_tile_zero_output_and_gradients(variant):
         block_kv_dkv=1024,
         block_kv_dkv_compute=128,
         max_logit_const=None,
-        fuse_reciprocal=variant == "schedule_only",
-        fwd_segment_schedule=True,
+        fuse_reciprocal=variant == "fused",
         bwd_segment_schedule=True,
         interpret=jax.default_backend() == "cpu",
     )
@@ -244,9 +235,6 @@ def test_fully_masked_query_in_live_tile_zero_output_and_gradients(variant):
         block_kv_compute=128,
         block_kv_dkv=1024,
         block_kv_dkv_compute=128,
-        fwd_segment_schedule=True,
-        fwd_pack_rowsum=variant == "packed",
-        use_cauchy_schwarz_softmax=variant == "cs",
         bwd_segment_schedule=True,
         bwd_compact_rows=True,
         bwd_defer_transpose=True,
@@ -274,19 +262,13 @@ def test_opt_in_gating_legacy_fallback_and_enabled_paths(monkeypatch):
   q, k, v, do = arrays
   unused = ~np.isin(np.asarray(ids.kv), np.asarray(ids.q))
 
-  calls = {"fwd_refine": 0, "bwd_schedule": 0}
-  orig_refine = sk._refine_mask_info_with_segments
+  calls = {"bwd_schedule": 0}
   orig_bwd_schedule = sk._segment_dkv_schedule
-
-  def tracked_refine(*args, **kwargs):
-    calls["fwd_refine"] += 1
-    return orig_refine(*args, **kwargs)
 
   def tracked_bwd_schedule(*args, **kwargs):
     calls["bwd_schedule"] += 1
     return orig_bwd_schedule(*args, **kwargs)
 
-  monkeypatch.setattr(sk, "_refine_mask_info_with_segments", tracked_refine)
   monkeypatch.setattr(sk, "_segment_dkv_schedule", tracked_bwd_schedule)
 
   base_cfg = _config(
@@ -297,14 +279,14 @@ def test_opt_in_gating_legacy_fallback_and_enabled_paths(monkeypatch):
       block_kv_dkv=256,
       block_kv_dkv_compute=128,
   )
-  assert base_cfg.fwd_segment_schedule is False
+  assert base_cfg.fwd_skip_disjoint_subtiles is False
   assert base_cfg.bwd_segment_schedule is False
   expected, _, *derivatives = _oracle(
       *arrays, ids, np.ones(shape, bool), base_cfg
   )
 
   cases = [
-      ("unset", base_cfg, False, False),
+      ("unset", base_cfg, False),
       (
           "explicit_disabled",
           _config(
@@ -314,16 +296,13 @@ def test_opt_in_gating_legacy_fallback_and_enabled_paths(monkeypatch):
               block_kv_compute=128,
               block_kv_dkv=256,
               block_kv_dkv_compute=128,
-              fwd_segment_schedule=False,
               fwd_skip_disjoint_subtiles=False,
-              fwd_pack_rowsum=False,
               bwd_segment_schedule=False,
               bwd_compact_rows=False,
               bwd_defer_transpose=False,
               bwd_fold_scale=False,
               bwd_skip_disjoint_subtiles=False,
           ),
-          False,
           False,
       ),
       (
@@ -335,12 +314,9 @@ def test_opt_in_gating_legacy_fallback_and_enabled_paths(monkeypatch):
               block_kv_compute=128,
               block_kv_dkv=256,
               block_kv_dkv_compute=128,
-              fwd_segment_schedule=False,
-              fwd_pack_rowsum=True,
               bwd_segment_schedule=False,
               bwd_compact_rows=True,
           ),
-          False,
           False,
       ),
       (
@@ -352,10 +328,8 @@ def test_opt_in_gating_legacy_fallback_and_enabled_paths(monkeypatch):
               block_kv_compute=128,
               block_kv_dkv=256,
               block_kv_dkv_compute=128,
-              fwd_segment_schedule=True,
               bwd_segment_schedule=True,
           ),
-          True,
           True,
       ),
       (
@@ -367,8 +341,6 @@ def test_opt_in_gating_legacy_fallback_and_enabled_paths(monkeypatch):
               block_kv_compute=128,
               block_kv_dkv=256,
               block_kv_dkv_compute=128,
-              fwd_segment_schedule=True,
-              fwd_pack_rowsum=True,
               bwd_segment_schedule=True,
               bwd_compact_rows=True,
               bwd_defer_transpose=True,
@@ -376,19 +348,16 @@ def test_opt_in_gating_legacy_fallback_and_enabled_paths(monkeypatch):
               bwd_skip_disjoint_subtiles=True,
           ),
           True,
-          True,
       ),
   ]
 
-  for label, cfg, expect_fwd, expect_bwd in cases:
-    calls["fwd_refine"] = 0
+  for label, cfg, expect_bwd in cases:
     calls["bwd_schedule"] = 0
     kernel = sk.make_splash_mha_single_device(
         sk.mask_lib.FullMask(shape), config=cfg
     )
     out, pb = jax.vjp(lambda q, k, v: kernel(q, k, v, ids), q, k, v)
     grads = pb(do)
-    assert (calls["fwd_refine"] > 0) is expect_fwd, f"{label}: {calls}"
     assert (calls["bwd_schedule"] > 0) is expect_bwd, f"{label}: {calls}"
     for actual, reference in zip((out, *grads), (expected, *derivatives)):
       error = np.linalg.norm(np.asarray(actual, np.float64) - reference)
@@ -598,53 +567,6 @@ def test_wide_vmap_union_with_unsafe_lse():
   np.testing.assert_array_equal(info.block_mask, [(0b01111110 << 2) | 1, 1])
 
 
-@pytest.mark.parametrize("n", [2, 16])
-def test_forward_prunes_coarse_collision_and_preserves_high_bit(n):
-  # ID 257 collides with 1 modulo 256. The coarse range [1, 513] also
-  # contains 257, yet no individual subtile in the first block can match.
-  # The only match in the second block is the last subtile (bit 31 for n=16).
-  ids = sk.SegmentIds(
-      jnp.full((128,), 257, jnp.int32),
-      jnp.repeat(jnp.array([1] + [513] * (2 * n - 2) + [257]), 128),
-  )
-  info, first, last, states = sk._refine_mask_info_with_segments(
-      sk.MaskInfo(*([None] * 7)),
-      ids,
-      q_blocks=1,
-      kv_blocks=2,
-      bq=128,
-      bkv=128 * n,
-      bkv_compute=128,
-      keep_empty_rows=True,
-  )
-  assert int(info.num_active_blocks[0]) == 1
-  assert int(info.active_cols[0]) == 1
-  assert int(states[0]) & 0xFFFFFFFF == 2 << (2 * (n - 1))
-  assert first[0] and last[0]
-
-
-def test_forward_subtile_union_preserves_empty_rows():
-  def schedule(q, kv):
-    return sk._refine_mask_info_with_segments(
-        sk.MaskInfo(*([None] * 7)),
-        sk.SegmentIds(q, kv),
-        q_blocks=2,
-        kv_blocks=2,
-        bq=128,
-        bkv=256,
-        bkv_compute=128,
-        keep_empty_rows=True,
-    )
-
-  qs = jnp.repeat(jnp.array([[1, 5], [4, 5]]), 128, axis=1)
-  ks = jnp.tile(jnp.repeat(jnp.arange(1, 5), 128), (2, 1))
-  info, _, _, states = jax.jit(jax.vmap(schedule, out_axes=None))(qs, ks)
-  assert int(info.num_active_blocks[0]) == 3
-  np.testing.assert_array_equal(info.active_rows[:3], [0, 0, 1])
-  np.testing.assert_array_equal(info.active_cols[:3], [0, 1, 0])
-  np.testing.assert_array_equal(states[:3], [1, 4, 0])
-
-
 @pytest.mark.parametrize("n", [2, 3, 4, 5, 6, 7, 8])
 def test_coalesce_respects_skip_bits_and_tail(n):
   # Start runs at odd offsets and exercise 4, 2, 1 as well as a skipped tail.
@@ -696,25 +618,6 @@ def test_folded_mask_zeros_masked_pairs_even_with_extreme_finite_lse():
   dq, dk, dv = sk._splash_attention_bwd(res=res, grads=do, **kernel.kwargs)[2:5]
   for grad in (dq, dk, dv):
     np.testing.assert_array_equal(np.asarray(grad), 0)
-
-
-@pytest.mark.parametrize("rowsum", [False, True])
-def test_forward_scans_partial_then_high_full_bit(rowsum):
-  shape = (128, 2048)
-  cfg = _config(
-      72, max_logit_const=None, block_kv=2048,
-      fwd_segment_schedule=True, fwd_pv_rowsum=rowsum,
-      fwd_kv_unroll=False,
-  )
-  kernel = sk.make_splash_mha_single_device(sk.mask_lib.FullMask(shape), config=cfg)
-  arrays, _ = _inputs(*shape, 72, 72)
-  q, k, v, _ = arrays
-  kv = jnp.full(2048, -1, jnp.int32).at[256:320].set(1).at[-128:].set(1)
-  ids = sk.SegmentIds(jnp.ones(128, jnp.int32), kv)
-  output = kernel(q, k, v, ids)
-  expected, *_ = _oracle(*arrays, ids, np.ones(shape, bool), cfg)
-  error = np.linalg.norm(np.asarray(output, np.float64) - expected)
-  assert error < 0.01 * np.linalg.norm(expected)
 
 
 @pytest.mark.parametrize("group,n", [(2, 2), (4, 5), (4, 8), (4, 3)])
@@ -853,100 +756,7 @@ def test_paired_mxu_dkv_preserves_widths_and_tail():
   assert dv.dtype == dk.dtype == jnp.float32
 
 
-@pytest.mark.parametrize(
-    "case",
-    ["cs_full_mask", "cs_dynamic_grid_1d", "online_packed"],
-)
-def test_fwd_segment_schedule_respects_partial_subtiles_with_segment_mask_on_partial_only(
-    case,
-):
-  shape = (256, 1024)
-  nq, nk = shape
-  arrays, ids = _inputs(nq, nk, 72, 72)
-  q, k, v, do = arrays
-  common = dict(
-      max_logit_const=None,
-      block_q=128,
-      block_kv=1024,
-      block_kv_compute=128,
-      block_q_dkv=128,
-      block_kv_dkv=256,
-      block_kv_dkv_compute=128,
-      q_layout=sk.QKVLayout.SEQ_MINOR,
-      k_layout=sk.QKVLayout.SEQ_MINOR,
-      v_layout=sk.QKVLayout.SEQ_MINOR,
-      use_base2_exp=True,
-      fwd_segment_schedule=True,
-      segment_mask_on_partial_only=True,
-      interpret=True,
-  )
-  if case == "online_packed":
-    cfg = _config(
-        72,
-        **common,
-        use_cauchy_schwarz_softmax=False,
-        fwd_pack_rowsum=True,
-    )
-  else:
-    cfg = _config(
-        72,
-        **common,
-        use_cauchy_schwarz_softmax=True,
-        fwd_pv_rowsum=True,
-    )
-
-  expected, _, *derivatives = _oracle(
-      *arrays, ids, np.ones(shape, bool), cfg
-  )
-  if case == "cs_dynamic_grid_1d":
-    q_blocks = nq // cfg.block_q
-    rows = jnp.arange(q_blocks, dtype=jnp.int32)
-    cols = jnp.zeros((q_blocks,), dtype=jnp.int32)
-    block_mask = jnp.full((q_blocks,), 2, dtype=jnp.int8)
-    fwd_mask_info = sk.MaskInfo(
-        mask_next=None,
-        active_rows=rows,
-        active_cols=cols,
-        block_mask=block_mask,
-        num_active_blocks=jnp.asarray([q_blocks], dtype=jnp.int32),
-        partial_mask_blocks=None,
-        q_sequence=None,
-    )
-    out = sk._splash_attention_fwd(
-        fwd_mask_info=fwd_mask_info,
-        dkv_mask_info=None,
-        q=q,
-        k=k,
-        v=v,
-        segment_ids=ids,
-        sinks=None,
-        save_residuals=False,
-        mask_value=sk.base.DEFAULT_MASK_VALUE,
-        is_mqa=False,
-        config=cfg,
-        mask_function=None,
-        fwd_mask_sparsity=0.0,
-        dkv_mask_sparsity=0.0,
-    )[0]
-    err = np.linalg.norm(np.asarray(out, np.float64) - expected)
-    assert err < 0.01 * np.linalg.norm(expected), (
-        f"{case}: rel_l2={err / np.linalg.norm(expected):.4f}"
-    )
-  else:
-    kernel = sk.make_splash_mha_single_device(
-        sk.mask_lib.FullMask(shape), config=cfg
-    )
-    out, pb = jax.vjp(lambda a, b, c: kernel(a, b, c, ids), q, k, v)
-    grads = pb(do)
-    for actual, reference in zip((out, *grads), (expected, *derivatives)):
-      err = np.linalg.norm(np.asarray(actual, np.float64) - reference)
-      assert err < 0.01 * np.linalg.norm(reference), (
-          f"{case}: rel_l2={err / np.linalg.norm(reference):.4f}"
-      )
-
-
 _EXPLICIT_ALL_OFF_FLAGS = dict(
-    fwd_segment_schedule=False,
     fwd_skip_disjoint_subtiles=False,
     bwd_segment_schedule=False,
     bwd_compact_rows=False,
@@ -954,13 +764,9 @@ _EXPLICIT_ALL_OFF_FLAGS = dict(
     bwd_sort_segments=False,
     bwd_fold_scale=False,
     bwd_coalesce_subtiles=False,
-    fwd_pv_rowsum=False,
     bwd_q_group_size=1,
     bwd_mxu="auto",
     enable_explicit_mxu=False,
-    fwd_q_layout=None,
-    fwd_pack_rowsum=False,
-    use_cauchy_schwarz_softmax=False,
 )
 
 _RELEASE_BASE_COMMIT = "2d3b6a34e06bb29c67afb86198c00a5a9899244e"
@@ -1254,7 +1060,7 @@ def test_legacy_all_off_preserves_finite_mask_value():
   # Enabling segment schedules with an explicit finite mask_value must not
   # prune blocks or discard mask_value.
   sched_cfg = sk.SplashConfig(
-      **base_kw, fwd_segment_schedule=True, bwd_segment_schedule=True
+      **base_kw, bwd_segment_schedule=True
   )
   sched_out = _run_mha_vjp(sk, mask, sched_cfg, q, k, v, do, ids, -1.0)
   ref_neg1 = _run_mha_vjp(

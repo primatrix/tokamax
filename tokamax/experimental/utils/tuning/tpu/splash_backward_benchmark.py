@@ -216,23 +216,28 @@ def forward_tile_work(config, seg, *, dim=72):
   width = bk // bc
   if width > 16:
     return {}  # No packed forward subtile states in this configuration.
-  states = sk._segment_subtile_mask(
-      seg,
-      q_blocks=seg.q.size // bq,
-      kv_blocks=seg.kv.size // bk,
-      bq=bq,
-      bkv=bk,
-      bkv_compute=bc,
-  )
-  shifts = 2 * np.arange(width)
-  states = ((np.asarray(states)[..., None] >> shifts) & 3).reshape(
-      seg.q.size // bq, seg.kv.size // bk, width
-  )
-  live = np.any(states != 0, axis=-1)
+  q_blocks = seg.q.size // bq
+  kv_blocks = seg.kv.size // bk
+  q_segs = np.asarray(seg.q).reshape(q_blocks, bq)
+  kv_sub_segs = np.asarray(seg.kv).reshape(kv_blocks, width, bc)
+  # Match segment subtile states: live if any q/kv ID overlaps, full if uniform.
+  live = np.zeros((q_blocks, kv_blocks, width), dtype=bool)
+  full = np.zeros((q_blocks, kv_blocks, width), dtype=bool)
+  for qi in range(q_blocks):
+    q_unique = np.unique(q_segs[qi])
+    q_const = q_unique.size == 1
+    for ki in range(kv_blocks):
+      for t in range(width):
+        kv_sub = kv_sub_segs[ki, t]
+        if q_const and kv_sub[0] == q_unique[0] and np.all(kv_sub == q_unique[0]):
+          full[qi, ki, t] = True
+          live[qi, ki, t] = True
+        elif np.any(np.isin(kv_sub, q_unique)):
+          live[qi, ki, t] = True
   return dict(
-      forward_tiles_per_head=int(np.count_nonzero(states)),
-      forward_full_tiles_per_head=int(np.count_nonzero(states == 2)),
-      forward_live_windows_per_head=int(live.sum()),
+      forward_tiles_per_head=int(np.count_nonzero(live)),
+      forward_full_tiles_per_head=int(np.count_nonzero(full)),
+      forward_live_windows_per_head=int(np.any(live, axis=-1).sum()),
       forward_empty_rows_per_head=int((~np.any(live, axis=1)).sum()),
   )
 
@@ -656,21 +661,8 @@ def main():
   )
   parser.add_argument("--diagnostics", action="store_true")
   parser.add_argument(
-      "--fwd-segment-schedule", action="store_true",
-      help="Enable opt-in forward 1D segment block pruning and subtile skipping.",
-  )
-  parser.add_argument(
-      "--fwd-pv-rowsum", action="store_true",
-      help="Use spare PV columns for the online denominator (changes rounding).",
-  )
-  parser.add_argument(
       "--fwd-pipeline", action="store_true",
-      help="Carry online state, use head-minor Q, compact statistics and LP scheduling.",
-  )
-  parser.add_argument(
-      "--fwd-pack-rowsum", action="store_true",
-      help="Pack the denominator into O on narrow heads. With --fwd-pipeline "
-      "use the default scheduler instead of LP.",
+      help="Carry online state, compact statistics and LP scheduling.",
   )
   parser.add_argument(
       "--enable-explicit-mxu", action="store_true",
@@ -755,13 +747,9 @@ def main():
   compact_forward = args.fwd_pipeline
   cfg = sk.SplashConfig(
       fwd_vmem_limit_bytes=args.fwd_vmem_mib * 1024**2 if args.fwd_vmem_mib else None,
-      fwd_segment_schedule=args.fwd_segment_schedule,
-      fwd_pv_rowsum=args.fwd_pv_rowsum,
-      fwd_pack_rowsum=args.fwd_pack_rowsum,
       compact_stats_output=compact_forward,
       omit_unused_max_logits=compact_forward,
-      fwd_q_layout=sk.QKVLayout.HEAD_DIM_MINOR if compact_forward else None,
-      use_experimental_scheduler=args.fwd_pipeline and not args.fwd_pack_rowsum,
+      use_experimental_scheduler=args.fwd_pipeline,
       block_q=min(fq, args.q),
       block_kv=min(fk, args.kv),
       block_kv_compute=min(fc, args.kv),
@@ -862,10 +850,6 @@ def main():
           record["explicit_mxu_mode"] = config.explicit_mxu_mode
         if args.fwd_pipeline:
           record["fwd_pipeline"] = True
-        if args.fwd_pack_rowsum:
-          record["fwd_pack_rowsum"] = True
-        if args.fwd_pv_rowsum:
-          record["fwd_pv_rowsum"] = True
         if args.bwd_vmem_mib:
           record["bwd_vmem_mib"] = args.bwd_vmem_mib
         if args.fwd_vmem_mib:

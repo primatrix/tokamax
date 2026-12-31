@@ -99,16 +99,6 @@ flags.DEFINE_integer(
     0,
     "Optional forward VMEM limit in MiB (0 uses Mosaic default).",
 )
-flags.DEFINE_bool(
-    "fwd_segment_schedule",
-    False,
-    "Whether to enable opt-in 1D segment block pruning and subtile skipping in forward.",
-)
-flags.DEFINE_bool(
-    "use_cauchy_schwarz_softmax",
-    False,
-    "Whether to enable mean-centered Cauchy-Schwarz softmax.",
-)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -243,9 +233,7 @@ def run_benchmark(
         k_layout=k_layout,
         v_layout=v_layout,
         fwd_vmem_limit_bytes=vmem_limit_bytes,
-        fwd_segment_schedule=flags.FLAGS.fwd_segment_schedule,
         use_experimental_scheduler=use_experimental_scheduler,
-        use_cauchy_schwarz_softmax=flags.FLAGS.use_cauchy_schwarz_softmax,
     )
 
     f = get_benchmark_func(
