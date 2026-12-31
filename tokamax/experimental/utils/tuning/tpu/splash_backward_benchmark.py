@@ -211,55 +211,30 @@ def tile_work(config, seg, lse):
 
 def forward_tile_work(config, seg, *, dim=72):
   """Count actual forward subtile states for shared IDs and a full mask."""
+  del dim
   bq, bk, bc = config.block_q, config.block_kv, config.block_kv_compute
   width = bk // bc
-  aligned = (
-      config.fwd_segment_schedule
-      and config.fwd_align_subtiles
-      and config.fwd_pack_rowsum
-      and config.max_logit_const is None and dim < sk.NUM_LANES
-      and config.k_layout == config.v_layout == sk.QKVLayout.SEQ_MINOR
-      and width in (8, 16, 32) and seg.kv.size // bc <= 4096
-  )
-  if width > 16 and not (aligned and width == 32):
+  if width > 16:
     return {}  # No packed forward subtile states in this configuration.
-  word_width = min(width, 16)
   states = sk._segment_subtile_mask(
       seg,
       q_blocks=seg.q.size // bq,
-      kv_blocks=seg.kv.size // (word_width * bc),
+      kv_blocks=seg.kv.size // bk,
       bq=bq,
-      bkv=word_width * bc,
+      bkv=bk,
       bkv_compute=bc,
   )
-  if aligned:
-    _, states = sk._align_subtile_windows(states, width)
-  shifts = 2 * np.arange(word_width)
+  shifts = 2 * np.arange(width)
   states = ((np.asarray(states)[..., None] >> shifts) & 3).reshape(
       seg.q.size // bq, seg.kv.size // bk, width
   )
   live = np.any(states != 0, axis=-1)
-  work = dict(
+  return dict(
       forward_tiles_per_head=int(np.count_nonzero(states)),
       forward_full_tiles_per_head=int(np.count_nonzero(states == 2)),
       forward_live_windows_per_head=int(live.sum()),
       forward_empty_rows_per_head=int((~np.any(live, axis=1)).sum()),
   )
-  if aligned and config.fwd_coalesce_subtiles:
-    # Each nonempty half follows the same dense or 4/2/1 sparse path.
-    groups = {1: 0, 2: 0, 4: 0, 8: 0}
-    for window in states[live].reshape(-1, 8):
-      i = 0
-      while i < 8:
-        if not window[i]:
-          i += 1
-          continue
-        size = next(n for n in (8, 4, 2, 1)
-                    if i + n <= 8 and window[i:i + n].all())
-        groups[size] += 1
-        i += size
-    work["forward_groups_per_head"] = groups
-  return work
 
 
 def _isa_counts(lines):
@@ -698,16 +673,6 @@ def main():
       "use the default scheduler instead of LP.",
   )
   parser.add_argument(
-      "--fwd-align-subtiles", action="store_true",
-      help="Align full-mask KV windows with --fwd-pack-rowsum. Uses head-minor "
-      "Q and compact statistics. Add --fwd-pipeline to also carry state.",
-  )
-  parser.add_argument(
-      "--fwd-coalesce-subtiles", action="store_true",
-      help="Group adjacent live forward subtiles. Requires "
-      "--fwd-align-subtiles and changes sparse-window scheduling.",
-  )
-  parser.add_argument(
       "--enable-explicit-mxu", action="store_true",
       help="Use low-level backward MXU operations (default schedule: reuse).",
   )
@@ -762,10 +727,6 @@ def main():
       or args.q > args.kv
   ):
     parser.error("Use positive dimensions and repeats, with q <= kv")
-  if args.fwd_align_subtiles and not args.fwd_pack_rowsum:
-    parser.error("--fwd-align-subtiles requires --fwd-pack-rowsum")
-  if args.fwd_coalesce_subtiles and not args.fwd_align_subtiles:
-    parser.error("--fwd-coalesce-subtiles requires --fwd-align-subtiles")
   if not args.enable_explicit_mxu and any(
       "bwd_mxu" in _VARIANTS[v] for v in args.variants
   ):
@@ -791,15 +752,12 @@ def main():
   print(jax.__version__, jax.devices()[0], info, flush=True)
   layout = sk.QKVLayout.SEQ_MINOR
   fq, fk, fc = map(int, args.forward_tile.split("x"))
-  compact_forward = args.fwd_pipeline or args.fwd_align_subtiles
+  compact_forward = args.fwd_pipeline
   cfg = sk.SplashConfig(
       fwd_vmem_limit_bytes=args.fwd_vmem_mib * 1024**2 if args.fwd_vmem_mib else None,
-      fwd_segment_schedule=args.fwd_segment_schedule or args.fwd_align_subtiles,
+      fwd_segment_schedule=args.fwd_segment_schedule,
       fwd_pv_rowsum=args.fwd_pv_rowsum,
-      fwd_carry=args.fwd_pipeline,
       fwd_pack_rowsum=args.fwd_pack_rowsum,
-      fwd_align_subtiles=args.fwd_align_subtiles,
-      fwd_coalesce_subtiles=args.fwd_coalesce_subtiles,
       compact_stats_output=compact_forward,
       omit_unused_max_logits=compact_forward,
       fwd_q_layout=sk.QKVLayout.HEAD_DIM_MINOR if compact_forward else None,
@@ -906,10 +864,6 @@ def main():
           record["fwd_pipeline"] = True
         if args.fwd_pack_rowsum:
           record["fwd_pack_rowsum"] = True
-        if args.fwd_align_subtiles:
-          record["fwd_align_subtiles"] = True
-        if args.fwd_coalesce_subtiles:
-          record["fwd_coalesce_subtiles"] = True
         if args.fwd_pv_rowsum:
           record["fwd_pv_rowsum"] = True
         if args.bwd_vmem_mib:

@@ -105,32 +105,6 @@ def test_forward_probe_work(case, programs, live, full):
   assert np.any(np.asarray(seg.kv).reshape(-1, 1024) == 1, axis=1).sum() == programs
 
 
-@pytest.mark.parametrize("case", bench._FWD_PROBES + ("empty",))
-@pytest.mark.parametrize("width", [16, 32])
-def test_double_window_keeps_forward_groups_and_segment_ids(case, width):
-  def workload(width):
-    cfg = bench.sk.SplashConfig(
-        block_q=128, block_kv=width * 128, block_kv_compute=128,
-        k_layout=bench.sk.QKVLayout.SEQ_MINOR,
-        v_layout=bench.sk.QKVLayout.SEQ_MINOR,
-        fwd_segment_schedule=True,
-        fwd_pack_rowsum=True, fwd_align_subtiles=True, fwd_coalesce_subtiles=True,
-    )
-    ids = bench._segments(case, cfg, 128, 8192)
-    return ids.kv, bench.forward_tile_work(cfg, ids)
-
-  ids, narrow = workload(width // 2)
-  wide_ids, wide = workload(width)
-  np.testing.assert_array_equal(ids, wide_ids)
-  assert wide["forward_live_windows_per_head"] == (
-      narrow["forward_live_windows_per_head"] + 1
-  ) // 2
-  assert narrow["forward_groups_per_head"] == wide["forward_groups_per_head"]
-  assert wide["forward_empty_rows_per_head"] == int(case == "empty")
-  groups = wide["forward_groups_per_head"]
-  assert sum(w * n for w, n in groups.items()) == wide["forward_tiles_per_head"]
-
-
 def test_forward_marginal_requires_equal_dma_and_matching_mxu_work():
   peak = 524_288 * 2e9
 
