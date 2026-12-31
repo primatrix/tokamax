@@ -1169,6 +1169,7 @@ def test_fwd_segment_schedule_respects_partial_subtiles_with_segment_mask_on_par
 
 _EXPLICIT_ALL_OFF_FLAGS = dict(
     fwd_segment_schedule=False,
+    fwd_skip_disjoint_subtiles=False,
     bwd_segment_schedule=False,
     bwd_compact_rows=False,
     bwd_defer_transpose=False,
@@ -1625,4 +1626,190 @@ def test_legacy_all_off_matches_release_base_suite(case):
       f"[release-diff] PASS base_sha={base_sha} case={case}"
       f" modes=(omitted,explicit_off) tensors={tuple(ref_base.keys())}",
       flush=True,
+  )
+
+
+def test_fwd_skip_disjoint_subtiles_matches_baseline():
+  h, s, d = 2, 1024, 72
+  bq, bkv, bc = 256, 512, 128
+  num_iters = bkv // bc
+  rng = np.random.default_rng(42)
+  q = jnp.asarray(0.2 * rng.standard_normal((h, s, d)), jnp.bfloat16)
+  k = jnp.asarray(0.2 * rng.standard_normal((h, s, d)), jnp.bfloat16)
+  v = jnp.asarray(0.2 * rng.standard_normal((h, s, d)), jnp.bfloat16)
+
+  # Covers full tiles (kind=2), partial tiles with disjoint subtiles (kind=1 +
+  # high skip bits), and partial tiles with all subtiles active (kind=1).
+  seg = np.zeros((s,), dtype=np.int32)
+  seg[0:640] = 1
+  seg[640:700] = 2
+  seg[768:832] = 3
+  seg[832:900] = 4
+  ids = sk.SegmentIds(
+      q=jnp.asarray(np.where(seg != 0, seg, -1), dtype=jnp.int32),
+      kv=jnp.asarray(seg, dtype=jnp.int32),
+  )
+
+  nq, nkv = s // bq, s // bkv
+  size = nq * nkv
+  q_raw = seg.reshape(nq, bq)
+  kv_raw = seg.reshape(nkv, bkv)
+  kv_sub = seg.reshape(nkv, num_iters, bc)
+  active = np.zeros((nq, nkv), dtype=bool)
+  full = np.zeros((nq, nkv), dtype=bool)
+  for i in range(nq):
+    qs = set(q_raw[i][q_raw[i] > 0].tolist())
+    qh = len(qs) == 1 and bool(np.all(q_raw[i] > 0))
+    for j in range(nkv):
+      ks = set(kv_raw[j][kv_raw[j] > 0].tolist())
+      kh = len(ks) == 1 and bool(np.all(kv_raw[j] > 0))
+      if qs & ks:
+        active[i, j] = True
+      if qh and kh and qs == ks:
+        full[i, j] = True
+  coords = np.argwhere(active)
+  count = int(coords.shape[0])
+  indices = np.full((size, 2), -1, dtype=np.int32)
+  indices[:count] = coords
+  plain_u8 = np.zeros((size,), dtype=np.uint8)
+  packed_u8 = np.zeros((size,), dtype=np.uint8)
+  saw_skip_bit = False
+  for idx in range(count):
+    r, c = int(indices[idx, 0]), int(indices[idx, 1])
+    if full[r, c]:
+      plain_u8[idx] = 2
+      packed_u8[idx] = 2
+    else:
+      plain_u8[idx] = 1
+      val = 1
+      qs = set(q_raw[r][q_raw[r] > 0].tolist())
+      for t in range(num_iters):
+        sub_pos = set(kv_sub[c, t][kv_sub[c, t] > 0].tolist())
+        if not (qs & sub_pos):
+          val |= 1 << (2 + t)
+          saw_skip_bit = True
+      packed_u8[idx] = val
+  assert saw_skip_bit
+
+  def make_mask(block_mask_u8):
+    return sk.MaskInfo(
+        mask_next=jnp.full((size,), -1, dtype=jnp.int8),
+        active_rows=jnp.asarray(indices[:, 0], dtype=jnp.int32),
+        active_cols=jnp.asarray(indices[:, 1], dtype=jnp.int32),
+        block_mask=jnp.asarray(block_mask_u8.view(np.int8), dtype=jnp.int8),
+        num_active_blocks=jnp.asarray([count], dtype=jnp.int32),
+        partial_mask_blocks=None,
+        q_sequence=None,
+    )
+
+  common = dict(
+      block_q=bq,
+      block_kv=bkv,
+      block_kv_compute=bc,
+      q_layout=sk.QKVLayout.SEQ_MINOR,
+      k_layout=sk.QKVLayout.SEQ_MINOR,
+      v_layout=sk.QKVLayout.SEQ_MINOR,
+      use_experimental_scheduler=True,
+      fwd_kv_unroll=True,
+      segment_mask_on_partial_only=True,
+      use_base2_exp=True,
+      combine_log2_scale=True,
+      fuse_reciprocal=True,
+      softmax_scale=d**-0.5,
+      interpret=True,
+  )
+  live_q = seg[None, :, None] > 0
+  live_lse = seg[None, :] > 0
+
+  for save_residuals in (False, True):
+    cfg_base = sk.SplashConfig(**common, fwd_skip_disjoint_subtiles=False)
+    cfg_skip = sk.SplashConfig(**common, fwd_skip_disjoint_subtiles=True)
+    res_base = sk._splash_attention_forward(
+        make_mask(plain_u8),
+        q,
+        k,
+        v,
+        ids,
+        None,
+        mask_value=sk.base.DEFAULT_MASK_VALUE,
+        is_mqa=False,
+        config=cfg_base,
+        save_residuals=save_residuals,
+        save_max_logits=False,
+        mask_function=None,
+        fwd_mask_sparsity=1.0,
+    )
+    res_skip = sk._splash_attention_forward(
+        make_mask(packed_u8),
+        q,
+        k,
+        v,
+        ids,
+        None,
+        mask_value=sk.base.DEFAULT_MASK_VALUE,
+        is_mqa=False,
+        config=cfg_skip,
+        save_residuals=save_residuals,
+        save_max_logits=False,
+        mask_function=None,
+        fwd_mask_sparsity=1.0,
+    )
+    if save_residuals:
+      out_base, stats_base = res_base
+      out_skip, stats_skip = res_skip
+      lse_base = stats_base["logsumexp"]
+      lse_skip = stats_skip["logsumexp"]
+      np.testing.assert_allclose(
+          np.where(live_lse, np.asarray(lse_skip, np.float32), 0.0),
+          np.where(live_lse, np.asarray(lse_base, np.float32), 0.0),
+          atol=1e-6,
+          rtol=0.0,
+      )
+    else:
+      out_base, out_skip = res_base, res_skip
+    np.testing.assert_allclose(
+        np.where(live_q, np.asarray(out_skip, np.float32), 0.0),
+        np.where(live_q, np.asarray(out_base, np.float32), 0.0),
+        atol=1e-6,
+        rtol=0.0,
+    )
+
+  # With plain 0/1/2 block_mask (no high bits set), enabling the flag must
+  # match the legacy path cleanly.
+  cfg_off = sk.SplashConfig(**common, fwd_skip_disjoint_subtiles=False)
+  out_plain = sk._splash_attention_forward(
+      make_mask(plain_u8),
+      q,
+      k,
+      v,
+      ids,
+      None,
+      mask_value=sk.base.DEFAULT_MASK_VALUE,
+      is_mqa=False,
+      config=cfg_off,
+      save_residuals=False,
+      save_max_logits=False,
+      mask_function=None,
+      fwd_mask_sparsity=1.0,
+  )
+  out_skip_plain = sk._splash_attention_forward(
+      make_mask(plain_u8),
+      q,
+      k,
+      v,
+      ids,
+      None,
+      mask_value=sk.base.DEFAULT_MASK_VALUE,
+      is_mqa=False,
+      config=sk.SplashConfig(**common, fwd_skip_disjoint_subtiles=True),
+      save_residuals=False,
+      save_max_logits=False,
+      mask_function=None,
+      fwd_mask_sparsity=1.0,
+  )
+  np.testing.assert_allclose(
+      np.where(live_q, np.asarray(out_skip_plain, np.float32), 0.0),
+      np.where(live_q, np.asarray(out_plain, np.float32), 0.0),
+      atol=1e-6,
+      rtol=0.0,
   )

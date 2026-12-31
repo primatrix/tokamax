@@ -222,6 +222,10 @@ class SplashConfig:
   # Caller contract: every full tile in MaskInfo must also be fully allowed
   # by the runtime segment IDs. Partial tiles retain exact segment checks.
   segment_mask_on_partial_only: bool = False
+  # Skip disjoint forward KV compute subtiles encoded in the high 6 bits of
+  # int8 block_mask (bit 2+t = 1 skips subtile t) on partial tiles without a
+  # dynamic while_loop. Mirrors bwd_skip_disjoint_subtiles for 2..6 subtiles.
+  fwd_skip_disjoint_subtiles: bool = False
   bwd_skip_disjoint_subtiles: bool = False
   fwd_vmem_limit_bytes: int | None = None
   bwd_vmem_limit_bytes: int | None = None
@@ -341,6 +345,7 @@ def _has_new_opt_flags(config: SplashConfig) -> bool:
   """Returns whether any opt-in packed-MHA optimization is enabled."""
   return bool(
       config.fwd_segment_schedule
+      or config.fwd_skip_disjoint_subtiles
       or config.fwd_pack_rowsum
       or config.fwd_align_subtiles
       or config.fwd_coalesce_subtiles
@@ -593,6 +598,7 @@ def flash_attention_kernel(
   use_neg_inf_mask = _use_neg_inf_mask(config, mask_value)
   groups_per_window = bkv // (8 * bkv_compute) if align_subtiles else 1
   should_run = True
+  skip_subtiles = jnp.int32(0)
   if align_subtiles:
     entry = active_cols_ref[grid_idx]
     j = entry & 0xFFF
@@ -609,6 +615,9 @@ def flash_attention_kernel(
     should_not_mask = True  # Only FullMask can shift its window.
   elif block_mask_ref is not None:
     kind = _block_mask_value(block_mask_ref, grid_idx, h, pl.num_programs(0))
+    if config.fwd_skip_disjoint_subtiles:
+      skip_subtiles = (kind.astype(jnp.int32) & 0xFF) >> 2
+      kind &= 3
     should_not_mask = kind != 1
     should_run = kind != 0
     should_initialize = bounds_start_ref[grid_idx].astype(jnp.bool_)
@@ -1374,13 +1383,30 @@ def flash_attention_kernel(
 
             lax.while_loop(lambda bits: bits != 0, step, packed_mask)
       else:
-        lax.fori_loop(
-            0,
-            num_iters,
-            partial(body, has_partial_mask=has_partial_mask),
-            None,
-            unroll=config.fwd_kv_unroll,
-        )
+        if (
+            config.fwd_skip_disjoint_subtiles
+            and has_partial_mask
+            and block_mask_ref is not None
+            and 1 < num_iters <= 6
+            and mask_ref is None
+            and mask_function is None
+        ):
+          def _masked_subtile(t, _):
+            @pl.when(((skip_subtiles >> t) & 1) == 0)
+            def _():
+              body(t, None, has_partial_mask=True)
+
+          lax.fori_loop(
+              0, num_iters, _masked_subtile, None, unroll=config.fwd_kv_unroll
+          )
+        else:
+          lax.fori_loop(
+              0,
+              num_iters,
+              partial(body, has_partial_mask=has_partial_mask),
+              None,
+              unroll=config.fwd_kv_unroll,
+          )
 
     if seed_first_group:
       @pl.when(seed)
