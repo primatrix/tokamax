@@ -355,7 +355,11 @@ def _use_native_layout(
       and q.dtype == k.dtype == v.dtype == jnp.bfloat16
       and config.q_layout == config.k_layout == config.v_layout
       == QKVLayout.SEQ_MINOR
-      and (config.max_logit_const == 0.0 or segmented_backward)
+      and (
+          config.max_logit_const == 0.0
+          or segmented_backward
+          or (config.max_logit_const is None and _has_new_opt_flags(config))
+      )
       and config.combine_log2_scale
       and config.softmax_scale is not None
       and config.use_base2_exp
@@ -629,7 +633,11 @@ def flash_attention_kernel(
       l_prev = l_scratch_ref[...]
       m_curr = jnp.max(logits, axis=0, keepdims=True)
       m_next = jnp.maximum(m_prev, jnp.broadcast_to(m_curr, m_prev.shape))
-      safe_m_next = jnp.where(m_next == -jnp.inf, 0.0, m_next)
+      safe_m_next = (
+          jnp.where(m_next == -jnp.inf, 0.0, m_next)
+          if use_neg_inf_mask
+          else m_next
+      )
       probabilities = exp(logits - safe_m_next[:1, :])
       alpha = exp(m_prev - safe_m_next)
       current_l = jnp.sum(probabilities, axis=0, keepdims=True)

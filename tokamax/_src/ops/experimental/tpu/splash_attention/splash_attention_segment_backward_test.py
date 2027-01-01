@@ -1305,8 +1305,16 @@ def test_fwd_skip_disjoint_subtiles_matches_baseline():
   for save_residuals in (False, True):
     cfg_base = sk.SplashConfig(**common, fwd_skip_disjoint_subtiles=False)
     cfg_skip = sk.SplashConfig(**common, fwd_skip_disjoint_subtiles=True)
+    mask_plain = make_mask(plain_u8)
+    mask_packed = make_mask(packed_u8)
+    assert not sk._use_native_layout(
+        cfg_base, q, k, v, ids, mask_plain, None, is_mqa=False
+    )
+    assert sk._use_native_layout(
+        cfg_skip, q, k, v, ids, mask_packed, None, is_mqa=False
+    )
     res_base = sk._splash_attention_forward(
-        make_mask(plain_u8),
+        mask_plain,
         q,
         k,
         v,
@@ -1321,7 +1329,22 @@ def test_fwd_skip_disjoint_subtiles_matches_baseline():
         fwd_mask_sparsity=1.0,
     )
     res_skip = sk._splash_attention_forward(
-        make_mask(packed_u8),
+        mask_packed,
+        q,
+        k,
+        v,
+        ids,
+        None,
+        mask_value=sk.base.DEFAULT_MASK_VALUE,
+        is_mqa=False,
+        config=cfg_skip,
+        save_residuals=save_residuals,
+        save_max_logits=False,
+        mask_function=None,
+        fwd_mask_sparsity=1.0,
+    )
+    res_skip_plain = sk._splash_attention_forward(
+        mask_plain,
         q,
         k,
         v,
@@ -1338,8 +1361,17 @@ def test_fwd_skip_disjoint_subtiles_matches_baseline():
     if save_residuals:
       out_base, stats_base = res_base
       out_skip, stats_skip = res_skip
+      out_skip_plain, stats_skip_plain = res_skip_plain
       lse_base = stats_base["logsumexp"]
       lse_skip = stats_skip["logsumexp"]
+      lse_skip_plain = stats_skip_plain["logsumexp"]
+      # Within native_layout=True, packed skip bits vs plain mask must match bitwise.
+      np.testing.assert_allclose(
+          np.where(live_lse, np.asarray(lse_skip, np.float32), 0.0),
+          np.where(live_lse, np.asarray(lse_skip_plain, np.float32), 0.0),
+          atol=0.0,
+          rtol=0.0,
+      )
       np.testing.assert_allclose(
           np.where(live_lse, np.asarray(lse_skip, np.float32), 0.0),
           np.where(live_lse, np.asarray(lse_base, np.float32), 0.0),
@@ -1347,50 +1379,19 @@ def test_fwd_skip_disjoint_subtiles_matches_baseline():
           rtol=0.0,
       )
     else:
-      out_base, out_skip = res_base, res_skip
+      out_base, out_skip, out_skip_plain = res_base, res_skip, res_skip_plain
+    # Within native_layout=True, packed skip bits vs plain mask must match bitwise.
+    np.testing.assert_allclose(
+        np.where(live_q, np.asarray(out_skip, np.float32), 0.0),
+        np.where(live_q, np.asarray(out_skip_plain, np.float32), 0.0),
+        atol=0.0,
+        rtol=0.0,
+    )
+    # Cross-layout (V@P native=True vs P@V native=False) may differ by <=1 BF16
+    # ULP in matmul contraction order.
     np.testing.assert_allclose(
         np.where(live_q, np.asarray(out_skip, np.float32), 0.0),
         np.where(live_q, np.asarray(out_base, np.float32), 0.0),
-        atol=1e-6,
-        rtol=0.0,
+        atol=1e-4,
+        rtol=1e-2,
     )
-
-  # With plain 0/1/2 block_mask (no high bits set), enabling the flag must
-  # match the legacy path cleanly.
-  cfg_off = sk.SplashConfig(**common, fwd_skip_disjoint_subtiles=False)
-  out_plain = sk._splash_attention_forward(
-      make_mask(plain_u8),
-      q,
-      k,
-      v,
-      ids,
-      None,
-      mask_value=sk.base.DEFAULT_MASK_VALUE,
-      is_mqa=False,
-      config=cfg_off,
-      save_residuals=False,
-      save_max_logits=False,
-      mask_function=None,
-      fwd_mask_sparsity=1.0,
-  )
-  out_skip_plain = sk._splash_attention_forward(
-      make_mask(plain_u8),
-      q,
-      k,
-      v,
-      ids,
-      None,
-      mask_value=sk.base.DEFAULT_MASK_VALUE,
-      is_mqa=False,
-      config=sk.SplashConfig(**common, fwd_skip_disjoint_subtiles=True),
-      save_residuals=False,
-      save_max_logits=False,
-      mask_function=None,
-      fwd_mask_sparsity=1.0,
-  )
-  np.testing.assert_allclose(
-      np.where(live_q, np.asarray(out_skip_plain, np.float32), 0.0),
-      np.where(live_q, np.asarray(out_plain, np.float32), 0.0),
-      atol=1e-6,
-      rtol=0.0,
-  )
